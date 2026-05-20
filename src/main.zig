@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const app_version = "0.1.17";
+const app_version = "0.1.18";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -561,6 +561,24 @@ fn runParseUriLines(allocator: std.mem.Allocator, options: Options) !void {
 
                 for (old_nodes, 0..) |old_node, old_idx| {
                     if (old_used[old_idx]) continue;
+                    if (countUnmatchedIdentity(rendered_nodes.items, new_used, .profile_name, old_node) != 1) continue;
+                    const new_idx = findUnmatchedIdentity(rendered_nodes.items, new_used, .profile_name, old_node) orelse continue;
+                    old_used[old_idx] = true;
+                    new_used[new_idx] = true;
+                    reused_old_index[new_idx] = old_idx;
+                }
+
+                for (old_nodes, 0..) |old_node, old_idx| {
+                    if (old_used[old_idx]) continue;
+                    if (countUnmatchedIdentity(rendered_nodes.items, new_used, .profile_secondary, old_node) != 1) continue;
+                    const new_idx = findUnmatchedIdentity(rendered_nodes.items, new_used, .profile_secondary, old_node) orelse continue;
+                    old_used[old_idx] = true;
+                    new_used[new_idx] = true;
+                    reused_old_index[new_idx] = old_idx;
+                }
+
+                for (old_nodes, 0..) |old_node, old_idx| {
+                    if (old_used[old_idx]) continue;
                     if (countUnmatchedIdentity(rendered_nodes.items, new_used, .scope_secondary, old_node) != 1) continue;
                     const new_idx = findUnmatchedIdentity(rendered_nodes.items, new_used, .scope_secondary, old_node) orelse continue;
                     old_used[old_idx] = true;
@@ -786,6 +804,7 @@ const CompareNode = struct {
     identity: []u8,
     primary: []u8,
     secondary: []u8,
+    profile_id: []u8,
     source_scope: []u8,
 
     fn deinit(self: *CompareNode, allocator: std.mem.Allocator) void {
@@ -799,6 +818,7 @@ const CompareNode = struct {
         allocator.free(self.identity);
         allocator.free(self.primary);
         allocator.free(self.secondary);
+        allocator.free(self.profile_id);
         allocator.free(self.source_scope);
     }
 };
@@ -812,6 +832,8 @@ fn canonicalSourceMetaAlloc(allocator: std.mem.Allocator, obj: std.json.ObjectMa
     defer allocator.free(source);
     const source_url_hash = (try jsonObjectTextAlloc(allocator, obj, "_source_url_hash")) orelse try allocator.dupe(u8, "");
     errdefer allocator.free(source_url_hash);
+    const profile_id = (try jsonObjectTextAlloc(allocator, obj, "_profile_id")) orelse try allocator.dupe(u8, "");
+    defer allocator.free(profile_id);
 
     if (std.mem.eql(u8, source, "subscribe")) {
         const raw_group = (try jsonObjectTextAlloc(allocator, obj, "group")) orelse try allocator.dupe(u8, "");
@@ -825,7 +847,9 @@ fn canonicalSourceMetaAlloc(allocator: std.mem.Allocator, obj: std.json.ObjectMa
         else
             try allocator.dupe(u8, "sub");
         errdefer allocator.free(airport_identity);
-        const source_scope = if (source_url_hash.len > 0)
+        const source_scope = if (profile_id.len > 0)
+            try std.fmt.allocPrint(allocator, "profile_{s}", .{profile_id})
+        else if (source_url_hash.len > 0)
             try std.fmt.allocPrint(allocator, "{s}_{s}", .{ airport_identity, source_url_hash })
         else
             try allocator.dupe(u8, airport_identity);
@@ -970,6 +994,10 @@ fn parseCompareNodeAlloc(allocator: std.mem.Allocator, line: []const u8, keep_ra
         .identity = identity,
         .primary = primary,
         .secondary = secondary,
+        .profile_id = blk: {
+            const value = try jsonObjectTextAlloc(allocator, obj, "_profile_id");
+            break :blk if (value) |text| text else try allocator.dupe(u8, "");
+        },
         .source_scope = try allocator.dupe(u8, source_meta.source_scope),
     };
 }
@@ -1165,13 +1193,17 @@ fn loadCompareNodesAlloc(allocator: std.mem.Allocator, path: []const u8, keep_ra
     return try nodes.toOwnedSlice(allocator);
 }
 
-fn countUnmatchedIdentity(nodes: []const CompareNode, used: []bool, field: enum { identity, primary, scope_secondary }, a: CompareNode) usize {
+const IdentityMatchField = enum { identity, primary, profile_name, profile_secondary, scope_secondary };
+
+fn countUnmatchedIdentity(nodes: []const CompareNode, used: []bool, field: IdentityMatchField, a: CompareNode) usize {
     var count: usize = 0;
     for (nodes, 0..) |node, idx| {
         if (used[idx]) continue;
         const matched = switch (field) {
             .identity => a.identity.len > 0 and std.mem.eql(u8, a.identity, node.identity),
             .primary => a.primary.len > 0 and std.mem.eql(u8, a.primary, node.primary),
+            .profile_name => a.profile_id.len > 0 and a.name.len > 0 and std.mem.eql(u8, a.profile_id, node.profile_id) and std.mem.eql(u8, a.name, node.name),
+            .profile_secondary => a.secondary.len > 0 and a.profile_id.len > 0 and std.mem.eql(u8, a.secondary, node.secondary) and std.mem.eql(u8, a.profile_id, node.profile_id),
             .scope_secondary => a.secondary.len > 0 and a.source_scope.len > 0 and std.mem.eql(u8, a.secondary, node.secondary) and std.mem.eql(u8, a.source_scope, node.source_scope),
         };
         if (matched) count += 1;
@@ -1179,12 +1211,14 @@ fn countUnmatchedIdentity(nodes: []const CompareNode, used: []bool, field: enum 
     return count;
 }
 
-fn findUnmatchedIdentity(nodes: []const CompareNode, used: []bool, field: enum { identity, primary, scope_secondary }, a: CompareNode) ?usize {
+fn findUnmatchedIdentity(nodes: []const CompareNode, used: []bool, field: IdentityMatchField, a: CompareNode) ?usize {
     for (nodes, 0..) |node, idx| {
         if (used[idx]) continue;
         const matched = switch (field) {
             .identity => a.identity.len > 0 and std.mem.eql(u8, a.identity, node.identity),
             .primary => a.primary.len > 0 and std.mem.eql(u8, a.primary, node.primary),
+            .profile_name => a.profile_id.len > 0 and a.name.len > 0 and std.mem.eql(u8, a.profile_id, node.profile_id) and std.mem.eql(u8, a.name, node.name),
+            .profile_secondary => a.secondary.len > 0 and a.profile_id.len > 0 and std.mem.eql(u8, a.secondary, node.secondary) and std.mem.eql(u8, a.profile_id, node.profile_id),
             .scope_secondary => a.secondary.len > 0 and a.source_scope.len > 0 and std.mem.eql(u8, a.secondary, node.secondary) and std.mem.eql(u8, a.source_scope, node.source_scope),
         };
         if (matched) return idx;
@@ -1239,6 +1273,28 @@ fn writeCompareDiff(writer: anytype, allocator: std.mem.Allocator, old_nodes: []
         new_used[new_idx] = true;
         try emitCompareLine(writer, "param", old_node, new_nodes[new_idx]);
         summary.param += 1;
+    }
+
+    for (old_nodes, 0..) |old_node, old_idx| {
+        if (old_used[old_idx]) continue;
+        if (countUnmatchedIdentity(new_nodes, new_used, .profile_name, old_node) != 1) continue;
+        const new_idx = findUnmatchedIdentity(new_nodes, new_used, .profile_name, old_node) orelse continue;
+        old_used[old_idx] = true;
+        new_used[new_idx] = true;
+        try emitCompareLine(writer, "param", old_node, new_nodes[new_idx]);
+        summary.param += 1;
+    }
+
+    for (old_nodes, 0..) |old_node, old_idx| {
+        if (old_used[old_idx]) continue;
+        if (countUnmatchedIdentity(new_nodes, new_used, .profile_secondary, old_node) != 1) continue;
+        const new_idx = findUnmatchedIdentity(new_nodes, new_used, .profile_secondary, old_node) orelse continue;
+        old_used[old_idx] = true;
+        new_used[new_idx] = true;
+        if (!std.mem.eql(u8, old_node.name, new_nodes[new_idx].name)) {
+            try emitCompareLine(writer, "rename", old_node, new_nodes[new_idx]);
+            summary.rename += 1;
+        }
     }
 
     for (old_nodes, 0..) |old_node, old_idx| {
@@ -1531,7 +1587,11 @@ fn buildIdentityMetaAlloc(allocator: std.mem.Allocator, base_json: []const u8, n
     else
         try allocator.dupe(u8, "");
     errdefer allocator.free(source_url_hash);
-    const source_scope = if (source_url_hash.len > 0)
+    const source_scope = if (options.profile_id) |profile_id|
+        try std.fmt.allocPrint(allocator, "profile_{s}", .{profile_id})
+    else if (options.source_scope) |value|
+        try allocator.dupe(u8, value)
+    else if (source_url_hash.len > 0)
         try std.fmt.allocPrint(allocator, "{s}_{s}", .{ airport_identity, source_url_hash })
     else
         try allocator.dupe(u8, airport_identity);

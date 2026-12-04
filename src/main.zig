@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const app_version = "0.1.19";
+const app_version = "0.1.20";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -124,6 +124,9 @@ const NormalizedNode = struct {
     protocol_param: ?[]const u8 = null,
     alpn: ?[]const u8 = null,
     congestion_control: ?[]const u8 = null,
+    udp_relay_mode: ?[]const u8 = null,
+    disable_sni: ?bool = null,
+    zero_rtt_handshake: ?bool = null,
     fingerprint: ?[]const u8 = null,
     public_key: ?[]const u8 = null,
     short_id: ?[]const u8 = null,
@@ -156,6 +159,7 @@ const NormalizedNode = struct {
         if (self.protocol_param) |v| allocator.free(v);
         if (self.alpn) |v| allocator.free(v);
         if (self.congestion_control) |v| allocator.free(v);
+        if (self.udp_relay_mode) |v| allocator.free(v);
         if (self.fingerprint) |v| allocator.free(v);
         if (self.public_key) |v| allocator.free(v);
         if (self.short_id) |v| allocator.free(v);
@@ -2050,6 +2054,14 @@ fn jsonFieldMaybeString(writer: anytype, first: *bool, key: []const u8, value: ?
     }
 }
 
+fn jsonFieldOptionalBool(writer: anytype, first: *bool, key: []const u8, value: ?bool) !void {
+    if (value) |enabled| {
+        try jsonFieldSeparator(writer, first);
+        try writeJsonString(writer, key);
+        try writer.writeAll(if (enabled) ":true" else ":false");
+    }
+}
+
 fn jsonFieldPort(writer: anytype, first: *bool, key: []const u8, port: u16) !void {
     var buf: [16]u8 = undefined;
     const text = try std.fmt.bufPrint(&buf, "{d}", .{port});
@@ -2203,32 +2215,15 @@ fn buildTuicJsonBase64Alloc(allocator: std.mem.Allocator, node: NormalizedNode, 
     defer out.deinit(allocator);
     const writer = out.writer(allocator);
 
-    const server_host = blk: {
-        if ((try rawUriQueryValueAlloc(allocator, node, "sni"))) |sni_value| {
-            defer allocator.free(sni_value);
-            if (isIpLiteral(node.server)) break :blk sni_value;
-        }
-        break :blk node.server;
-    };
-
-    const ip_value = blk: {
-        if ((try rawUriQueryValueAlloc(allocator, node, "sni"))) |_| {
-            if (isIpLiteral(node.server)) break :blk node.server;
-        }
-        if (node.host) |host_value| {
-            if (!std.mem.eql(u8, host_value, node.server)) break :blk host_value;
-        }
-        break :blk null;
-    };
-
     try writer.writeAll("{\"relay\":{");
     var first = true;
-    const server_text = try formatHostPortAlloc(allocator, server_host, node.port);
+    const server_text = try formatHostPortAlloc(allocator, node.server, node.port);
     defer allocator.free(server_text);
     try jsonFieldString(writer, &first, "server", server_text);
     try jsonFieldMaybeString(writer, &first, "uuid", node.uuid);
     try jsonFieldMaybeString(writer, &first, "password", node.password);
-    try jsonFieldMaybeString(writer, &first, "ip", ip_value);
+    try jsonFieldMaybeString(writer, &first, "ip", node.host);
+    try jsonFieldMaybeString(writer, &first, "sni", node.sni);
     if (node.alpn) |alpn_value| {
         const alpn_json = try splitCsvToJsonArrayAlloc(allocator, alpn_value);
         defer allocator.free(alpn_json);
@@ -2238,9 +2233,10 @@ fn buildTuicJsonBase64Alloc(allocator: std.mem.Allocator, node: NormalizedNode, 
         try writer.writeAll(alpn_json);
     }
     try jsonFieldMaybeString(writer, &first, "congestion_control", node.congestion_control);
-    if (effectiveAllowInsecure(node, options)) {
-        try jsonFieldString(writer, &first, "skip_cert_verify", "true");
-    }
+    try jsonFieldMaybeString(writer, &first, "udp_relay_mode", node.udp_relay_mode);
+    try jsonFieldOptionalBool(writer, &first, "disable_sni", node.disable_sni);
+    try jsonFieldOptionalBool(writer, &first, "zero_rtt_handshake", node.zero_rtt_handshake);
+    try jsonFieldOptionalBool(writer, &first, "skip_cert_verify", if (options.sub_ai_force) true else node.allow_insecure);
     try writer.writeAll("}}");
 
     return try base64EncodeAlloc(allocator, out.items);
@@ -2272,25 +2268,6 @@ fn formatHostPortAlloc(allocator: std.mem.Allocator, host: []const u8, port: u16
         return try std.fmt.allocPrint(allocator, "[{s}]:{d}", .{ host, port });
     }
     return try std.fmt.allocPrint(allocator, "{s}:{d}", .{ host, port });
-}
-
-fn isIpLiteral(host: []const u8) bool {
-    return isIpv4Literal(host) or isIpv6Literal(host);
-}
-
-fn isIpv4Literal(host: []const u8) bool {
-    var parts = std.mem.splitScalar(u8, host, '.');
-    var count: usize = 0;
-    while (parts.next()) |part| {
-        count += 1;
-        if (part.len == 0) return false;
-        _ = std.fmt.parseInt(u8, part, 10) catch return false;
-    }
-    return count == 4;
-}
-
-fn isIpv6Literal(host: []const u8) bool {
-    return std.mem.indexOfScalar(u8, host, ':') != null;
 }
 
 fn readStreamCompatAlloc(allocator: std.mem.Allocator, file: std.fs.File, max_bytes: usize) ![]u8 {
@@ -3474,6 +3451,9 @@ fn parseTuic(allocator: std.mem.Allocator, line: []const u8, options: Options) !
         if (std.mem.indexOfScalar(u8, auth, ':')) |colon| {
             uuid = auth[0..colon];
             password = auth[colon + 1 ..];
+        } else if (std.ascii.indexOfIgnoreCase(auth, "%3a")) |colon| {
+            uuid = auth[0..colon];
+            password = auth[colon + 3 ..];
         }
     }
 
@@ -3482,24 +3462,32 @@ fn parseTuic(allocator: std.mem.Allocator, line: []const u8, options: Options) !
     const name = if (parts.fragment.len > 0) try urlDecodeAlloc(allocator, parts.fragment) else try allocator.dupe(u8, hp.host);
     defer allocator.free(name);
 
-    if (uuid == null) uuid = try queryValueBorrowed(allocator, query_main.query, "uuid");
-    if (uuid == null) uuid = try queryValueBorrowed(allocator, query_main.query, "id");
-    if (password == null) password = try queryValueBorrowed(allocator, query_main.query, "password");
-    if (password == null) password = try queryValueBorrowed(allocator, query_main.query, "passwd");
-    if (password == null) password = try queryValueBorrowed(allocator, query_main.query, "token");
-    if (uuid == null or password == null) return error.InvalidUri;
-
     var node = try baseNode(allocator, "tuic", name, hp.host, hp.port, options);
-    node.uuid = try allocator.dupe(u8, uuid.?);
-    node.password = try allocator.dupe(u8, password.?);
-    if (try queryValueAlloc(allocator, query_main.query, "alpn")) |v| node.alpn = v;
-    if (try queryValueAlloc(allocator, query_main.query, "congestion_control")) |v| node.congestion_control = v;
-    if (try queryValueAlloc(allocator, query_main.query, "sni")) |v| node.sni = v;
-    if (try queryValueAlloc(allocator, query_main.query, "ip")) |v| node.host = v;
-    if (try queryBoolValue(query_main.query, "allow_insecure")) |v| node.allow_insecure = v;
-    if (try queryBoolValue(query_main.query, "allowInsecure")) |v| node.allow_insecure = v;
-    if (try queryBoolValue(query_main.query, "insecure")) |v| node.allow_insecure = v;
-    if (try queryBoolValue(query_main.query, "skip_cert_verify")) |v| node.allow_insecure = v;
+    errdefer node.deinit(allocator);
+    if (hp.host.len == 0 or hp.port == 0) return error.InvalidUri;
+    node.uuid = if (uuid != null and uuid.?.len > 0) try urlDecodeAlloc(allocator, uuid.?) else try tuicQuery(allocator, query_main.query, &.{ "uuid", "id" });
+    node.password = if (password != null and password.?.len > 0) try urlDecodeAlloc(allocator, password.?) else try tuicQuery(allocator, query_main.query, &.{ "password", "passwd", "token" });
+    if (node.uuid == null or node.password == null) return error.InvalidUri;
+    const query = query_main.query;
+    node.alpn = try tuicQuery(allocator, query, &.{"alpn"});
+    node.sni = try tuicQuery(allocator, query, &.{ "sni", "server_name", "server-name" });
+    node.host = try tuicQuery(allocator, query, &.{"ip"});
+    if (try tuicQuery(allocator, query, &.{ "udp_relay_mode", "udp-relay-mode", "udpRelayMode" })) |v| {
+        defer allocator.free(v);
+        const lower = try asciiLowerAlloc(allocator, v);
+        node.udp_relay_mode = lower;
+        if (!std.mem.eql(u8, lower, "native") and !std.mem.eql(u8, lower, "quic")) return error.InvalidUri;
+    }
+    if (try tuicQuery(allocator, query, &.{ "congestion_control", "congestion-controller", "congestion-control", "congestionControl" })) |v| {
+        defer allocator.free(v);
+        const cc = if (std.ascii.eqlIgnoreCase(v, "new_reno") or std.ascii.eqlIgnoreCase(v, "new-reno")) "newreno" else v;
+        node.congestion_control = try asciiLowerAlloc(allocator, cc);
+        const lower = node.congestion_control.?;
+        if (!std.mem.eql(u8, lower, "bbr") and !std.mem.eql(u8, lower, "bbr3") and !std.mem.eql(u8, lower, "cubic") and !std.mem.eql(u8, lower, "newreno")) return error.InvalidUri;
+    }
+    node.allow_insecure = try tuicBool(allocator, query, &.{ "allow_insecure", "allowInsecure", "insecure", "skip_cert_verify", "skip-cert-verify" });
+    node.disable_sni = try tuicBool(allocator, query, &.{ "disable_sni", "disable-sni" });
+    node.zero_rtt_handshake = try tuicBool(allocator, query, &.{ "zero_rtt_handshake", "zero-rtt-handshake", "reduce-rtt", "reduce_rtt" });
     if (options.include_raw) node.raw_uri = try allocator.dupe(u8, line);
     return node;
 }
@@ -4214,9 +4202,22 @@ fn queryValueAlloc(allocator: std.mem.Allocator, query: []const u8, key: []const
     return null;
 }
 
-fn queryValueBorrowed(allocator: std.mem.Allocator, query: []const u8, key: []const u8) !?[]const u8 {
-    if (try queryValueAlloc(allocator, query, key)) |value| return value;
+fn tuicQuery(allocator: std.mem.Allocator, query: []const u8, keys: []const []const u8) !?[]u8 {
+    for (keys) |key| {
+        if (try queryValueAlloc(allocator, query, key)) |value| {
+            if (value.len > 0) return value;
+            allocator.free(value);
+        }
+    }
     return null;
+}
+
+fn tuicBool(allocator: std.mem.Allocator, query: []const u8, keys: []const []const u8) !?bool {
+    const value = try tuicQuery(allocator, query, keys) orelse return null;
+    defer allocator.free(value);
+    for ([_][]const u8{ "1", "true", "yes", "on" }) |s| if (std.ascii.eqlIgnoreCase(value, s)) return true;
+    for ([_][]const u8{ "0", "false", "no", "off" }) |s| if (std.ascii.eqlIgnoreCase(value, s)) return false;
+    return error.InvalidUri;
 }
 
 fn decodeOptionalB64QueryValue(allocator: std.mem.Allocator, query: []const u8, key: []const u8) !?[]u8 {
@@ -4296,6 +4297,36 @@ test "inspect malformed base64 uri lines with trailing char" {
     const info = try detectContentInfo(allocator, src);
     defer allocator.free(info.content);
     try std.testing.expectEqual(InputKind.base64_uri_lines, info.kind);
+}
+
+test "TUIC relay URI preserves typed options and escaped credentials" {
+    const allocator = std.testing.allocator;
+    const options = Options{ .command = .parse_uri_lines };
+    const link = "tuic://uuid:p%2541+%2B%40%3A@[2001:db8::1]:8443?udp-relay-mode=QUIC&congestion-controller=new_reno&alpn=h3%2Cfoo&sni=cert.test&disable-sni=0&reduce-rtt=1&allowInsecure=1";
+    var node = try parseTuic(allocator, link, options);
+    defer node.deinit(allocator);
+    const encoded = try buildTuicJsonBase64Alloc(allocator, node, options);
+    defer allocator.free(encoded);
+    const raw = try decodeBase64SmartAlloc(allocator, encoded);
+    defer allocator.free(raw);
+    var config = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
+    defer config.deinit();
+    const relay = config.value.object.get("relay").?.object;
+    try std.testing.expectEqualStrings("[2001:db8::1]:8443", relay.get("server").?.string);
+    try std.testing.expectEqualStrings("p%41++@:", relay.get("password").?.string);
+    try std.testing.expectEqualStrings("cert.test", relay.get("sni").?.string);
+    try std.testing.expectEqualStrings("quic", relay.get("udp_relay_mode").?.string);
+    try std.testing.expectEqualStrings("newreno", relay.get("congestion_control").?.string);
+    try std.testing.expectEqual(@as(usize, 2), relay.get("alpn").?.array.items.len);
+    try std.testing.expect(relay.get("skip_cert_verify").?.bool and relay.get("zero_rtt_handshake").?.bool);
+    try std.testing.expect(!relay.get("disable_sni").?.bool and !relay.contains("ip"));
+
+    var defaults = try parseTuic(allocator, "tuic://host/?uuid=id&token=p%2B%25", options);
+    defer defaults.deinit(allocator);
+    try std.testing.expectEqualStrings("p+%", defaults.password.?);
+    try std.testing.expect(defaults.zero_rtt_handshake == null and defaults.udp_relay_mode == null);
+    try std.testing.expectError(error.InvalidUri, parseTuic(allocator, "tuic://id:p@host?udp_relay_mode=invalid", options));
+    try std.testing.expectError(error.InvalidUri, parseTuic(allocator, "tuic://id:p@host?allow_insecure=invalid", options));
 }
 
 test "Hysteria2 authority and mport preserve ports and hopping interval" {

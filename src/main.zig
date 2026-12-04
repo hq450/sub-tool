@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const app_version = "0.1.20";
+const app_version = "0.1.21";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -102,6 +102,8 @@ const NormalizedNode = struct {
     name: []const u8,
     server: []const u8,
     port: u16,
+    xhttp_extra: ?[]const u8 = null,
+    finalmask: ?[]const u8 = null,
     hy2_ports: ?[]const u8 = null,
     hy2_hop_interval: ?u31 = null,
 
@@ -139,6 +141,8 @@ const NormalizedNode = struct {
         allocator.free(self.scheme);
         allocator.free(self.name);
         allocator.free(self.server);
+        if (self.xhttp_extra) |v| allocator.free(v);
+        if (self.finalmask) |v| allocator.free(v);
         if (self.hy2_ports) |v| allocator.free(v);
         if (self.group) |v| allocator.free(v);
         if (self.source_tag) |v| allocator.free(v);
@@ -1854,7 +1858,9 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
         const headtype = node.protocol;
         const x_grpc_mode = if (std.mem.eql(u8, network, "grpc")) (mode_value orelse "gun") else null;
         const x_xhttp_mode = if (std.mem.eql(u8, network, "xhttp")) mode_value else null;
-        const kcp_seed = if (std.mem.eql(u8, network, "kcp")) path_value else null;
+        const explicit_seed = try rawUriQueryValueAlloc(allocator, node, "seed");
+        defer if (explicit_seed) |v| allocator.free(v);
+        const kcp_seed = if (std.mem.eql(u8, network, "kcp")) (explicit_seed orelse path_value) else null;
         const encryption = if (node.method) |v| v else if (std.mem.eql(u8, node.scheme, "vmess")) "auto" else "none";
 
         try jsonFieldMaybeString(writer, &first, "group", group_hash);
@@ -1870,6 +1876,8 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
         try jsonFieldMaybeString(writer, &first, "xray_grpc_mode", x_grpc_mode);
         try jsonFieldMaybeString(writer, &first, "xray_grpc_authority", authority_value);
         try jsonFieldMaybeString(writer, &first, "xray_xhttp_mode", x_xhttp_mode);
+        try jsonFieldMaybeString(writer, &first, "xray_xhttp_extra", node.xhttp_extra);
+        try jsonFieldMaybeString(writer, &first, "xray_fm", node.finalmask);
         try jsonFieldMaybeString(writer, &first, "xray_headtype_kcp", if (std.mem.eql(u8, network, "kcp")) (headtype orelse "none") else null);
         try jsonFieldMaybeString(writer, &first, "xray_headtype_quic", if (std.mem.eql(u8, network, "quic")) (headtype orelse "none") else null);
         try jsonFieldMaybeString(writer, &first, "xray_headtype_tcp", if (std.mem.eql(u8, network, "tcp")) (headtype orelse "none") else null);
@@ -3336,6 +3344,26 @@ fn parseVmessUriEncoded(allocator: std.mem.Allocator, line: []const u8, options:
     return node;
 }
 
+// Decode the query parameter before validating. Keep its text for lossless URI round trips.
+fn xrayQueryObject(allocator: std.mem.Allocator, query: []const u8, key: []const u8) !?[]const u8 {
+    var parts = std.mem.splitScalar(u8, query, '&');
+    while (parts.next()) |pair| {
+        const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+        if (!std.mem.eql(u8, pair[0..eq], key)) continue;
+        if (eq + 1 == pair.len) return null;
+        const value = try urlDecodeAlloc(allocator, pair[eq + 1 ..]);
+        errdefer allocator.free(value);
+        const trimmed = std.mem.trim(u8, value, " \t\r\n");
+        if (trimmed.len == 0 or trimmed[0] != '{' or !try std.json.validate(allocator, trimmed)) return error.InvalidUri;
+        // Legacy DBus exports one field per line. Valid JSON strings cannot contain literal CR/LF.
+        for (value) |*ch| {
+            if (ch.* == '\r' or ch.* == '\n') ch.* = ' ';
+        }
+        return value;
+    }
+    return null;
+}
+
 fn parseVlessLike(allocator: std.mem.Allocator, scheme: []const u8, line: []const u8, options: Options) !NormalizedNode {
     const body = try requireBody(line, scheme);
     const parts = splitFragment(body);
@@ -3351,25 +3379,34 @@ fn parseVlessLike(allocator: std.mem.Allocator, scheme: []const u8, line: []cons
     defer allocator.free(name);
 
     var node = try baseNode(allocator, scheme, name, hp.host, hp.port, options);
+    errdefer node.deinit(allocator);
     node.uuid = try allocator.dupe(u8, userinfo);
     if (query_main.query.len > 0) {
-        if (try queryValueAlloc(allocator, query_main.query, "encryption")) |v| node.method = v;
-        if (try queryValueAlloc(allocator, query_main.query, "type")) |v| node.network = v;
-        if (try queryValueAlloc(allocator, query_main.query, "security")) |v| node.security = v;
-        if (try queryValueAlloc(allocator, query_main.query, "host")) |v| node.host = v;
-        if (try queryValueAlloc(allocator, query_main.query, "path")) |v| node.path = v;
-        if (try queryValueAlloc(allocator, query_main.query, "sni")) |v| node.sni = v;
-        if (try queryValueAlloc(allocator, query_main.query, "flow")) |v| node.flow = v;
-        if (try queryValueAlloc(allocator, query_main.query, "fp")) |v| node.fingerprint = v;
-        if (try queryValueAlloc(allocator, query_main.query, "pbk")) |v| node.public_key = v;
-        if (try queryValueAlloc(allocator, query_main.query, "sid")) |v| node.short_id = v;
-        if (try queryValueAlloc(allocator, query_main.query, "spx")) |v| node.spider_x = v;
-        if (try queryValueAlloc(allocator, query_main.query, "alpn")) |v| node.alpn = v;
-        if (try queryValueAlloc(allocator, query_main.query, "headerType")) |v| node.protocol = v;
-        if (try queryBoolValue(query_main.query, "allowInsecure")) |v| node.allow_insecure = v;
-        if (try queryBoolValue(query_main.query, "insecure")) |v| node.allow_insecure = v;
+        const query = try std.mem.replaceOwned(u8, allocator, query_main.query, "+", " ");
+        defer allocator.free(query);
+        if (try queryValueAlloc(allocator, query, "encryption")) |v| node.method = v;
+        if (try queryValueAlloc(allocator, query, "type")) |v| {
+            defer allocator.free(v);
+            const network = if (std.ascii.eqlIgnoreCase(v, "splithttp")) "xhttp" else if (std.ascii.eqlIgnoreCase(v, "raw")) "tcp" else if (std.ascii.eqlIgnoreCase(v, "mkcp")) "kcp" else if (std.ascii.eqlIgnoreCase(v, "websocket")) "ws" else v;
+            node.network = try asciiLowerAlloc(allocator, network);
+        }
+        if (std.mem.eql(u8, node.network orelse "tcp", "xhttp")) node.xhttp_extra = try xrayQueryObject(allocator, query, "extra");
+        node.finalmask = try xrayQueryObject(allocator, query, "fm");
+        if (try queryValueAlloc(allocator, query, "security")) |v| node.security = v;
+        if (try queryValueAlloc(allocator, query, "host")) |v| node.host = v;
+        if (try queryValueAlloc(allocator, query, "path")) |v| node.path = v;
+        if (try queryValueAlloc(allocator, query, "sni")) |v| node.sni = v;
+        if (try queryValueAlloc(allocator, query, "flow")) |v| node.flow = v;
+        if (try queryValueAlloc(allocator, query, "fp")) |v| node.fingerprint = v;
+        if (try queryValueAlloc(allocator, query, "pbk")) |v| node.public_key = v;
+        if (try queryValueAlloc(allocator, query, "sid")) |v| node.short_id = v;
+        if (try queryValueAlloc(allocator, query, "spx")) |v| node.spider_x = v;
+        if (try queryValueAlloc(allocator, query, "alpn")) |v| node.alpn = v;
+        if (try queryValueAlloc(allocator, query, "headerType")) |v| node.protocol = v;
+        if (try queryBoolValue(query, "allowInsecure")) |v| node.allow_insecure = v;
+        if (try queryBoolValue(query, "insecure")) |v| node.allow_insecure = v;
     }
-    if (options.include_raw) node.raw_uri = try allocator.dupe(u8, line);
+    if (options.include_raw or options.format == .fancyss) node.raw_uri = try allocator.dupe(u8, line);
     return node;
 }
 
@@ -4297,6 +4334,24 @@ test "inspect malformed base64 uri lines with trailing char" {
     const info = try detectContentInfo(allocator, src);
     defer allocator.free(info.content);
     try std.testing.expectEqual(InputKind.base64_uri_lines, info.kind);
+}
+
+test "Xray form query objects survive VLESS and VMess AEAD imports" {
+    const allocator = std.testing.allocator;
+    const query = "id@host:443?type=splithttp&mode=stream-up&extra=%7B%22headers%22:%7B%22x%22:%22A+%2B+B%26%23%3D%22%7D,%22n%22:9007199254740993%7D&fm=%7B%22udp%22:[],%22v%22:null%7D";
+    const options = Options{ .command = .parse_uri_lines, .format = .fancyss };
+    for ([_][]const u8{ "vless", "vmess" }) |scheme| {
+        const uri = try std.fmt.allocPrint(allocator, "{s}://{s}", .{ scheme, query });
+        defer allocator.free(uri);
+        var node = try parseVlessLike(allocator, scheme, uri, options);
+        defer node.deinit(allocator);
+        try std.testing.expectEqualStrings("xhttp", node.network.?);
+        try std.testing.expectEqualStrings("{\"headers\":{\"x\":\"A + B&#=\"},\"n\":9007199254740993}", node.xhttp_extra.?);
+        try std.testing.expectEqualStrings("{\"udp\":[],\"v\":null}", node.finalmask.?);
+        if (std.mem.eql(u8, scheme, "vmess")) try std.testing.expect(isVmessPlainUri(node));
+    }
+    try std.testing.expectError(error.InvalidUri, parseVlessLike(allocator, "vless", "vless://u@host:443?type=xhttp&extra=[]", options));
+    try std.testing.expectError(error.InvalidUri, parseVlessLike(allocator, "vless", "vless://u@host:443?type=tcp&fm=%7B", options));
 }
 
 test "TUIC relay URI preserves typed options and escaped credentials" {

@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const app_version = "0.1.18";
+const app_version = "0.1.19";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -102,6 +102,8 @@ const NormalizedNode = struct {
     name: []const u8,
     server: []const u8,
     port: u16,
+    hy2_ports: ?[]const u8 = null,
+    hy2_hop_interval: ?u31 = null,
 
     group: ?[]const u8 = null,
     source_tag: ?[]const u8 = null,
@@ -134,6 +136,7 @@ const NormalizedNode = struct {
         allocator.free(self.scheme);
         allocator.free(self.name);
         allocator.free(self.server);
+        if (self.hy2_ports) |v| allocator.free(v);
         if (self.group) |v| allocator.free(v);
         if (self.source_tag) |v| allocator.free(v);
         if (self.protocol) |v| allocator.free(v);
@@ -1985,7 +1988,13 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
         try jsonFieldString(writer, &first, "name", node.name);
         try jsonFieldString(writer, &first, "type", "8");
         try jsonFieldString(writer, &first, "hy2_server", node.server);
-        try jsonFieldPort(writer, &first, "hy2_port", node.port);
+        if (node.hy2_ports) |ports| {
+            try jsonFieldString(writer, &first, "hy2_port", ports);
+        } else try jsonFieldPort(writer, &first, "hy2_port", node.port);
+        if (node.hy2_hop_interval) |interval| {
+            var buf: [10]u8 = undefined;
+            try jsonFieldString(writer, &first, "hy2_hop_interval", try std.fmt.bufPrint(&buf, "{d}", .{interval}));
+        }
         try jsonFieldMaybeString(writer, &first, "hy2_pass", node.password);
         try jsonFieldMaybeString(writer, &first, "hy2_ai", if (ai) "1" else null);
         try jsonFieldMaybeString(writer, &first, "hy2_pcs", node.public_key);
@@ -3495,6 +3504,26 @@ fn parseTuic(allocator: std.mem.Allocator, line: []const u8, options: Options) !
     return node;
 }
 
+fn normalizeHy2Ports(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    var result: std.Io.Writer.Allocating = .init(allocator);
+    defer result.deinit();
+    var ports = std.mem.splitScalar(u8, text, ',');
+    while (ports.next()) |item| {
+        var bounds = std.mem.splitScalar(u8, item, '-');
+        var first: u16 = 0;
+        while (bounds.next()) |bound| {
+            if (bound.len == 0 or std.mem.trim(u8, bound, "0123456789").len != 0) return error.InvalidUri;
+            const port = try parsePort(bound);
+            if (port == 0 or (first != 0 and (port < first or bounds.peek() != null))) return error.InvalidUri;
+            if (first != 0) try result.writer.writeByte('-');
+            try result.writer.print("{d}", .{port});
+            first = port;
+        }
+        if (ports.peek() != null) try result.writer.writeByte(',');
+    }
+    return result.toOwnedSlice();
+}
+
 fn parseHy2(allocator: std.mem.Allocator, scheme: []const u8, line: []const u8, options: Options) !NormalizedNode {
     const body = try requireBody(line, scheme);
     const parts = splitFragment(body);
@@ -3508,13 +3537,32 @@ fn parseHy2(allocator: std.mem.Allocator, scheme: []const u8, line: []const u8, 
         password = authority[0..pos];
         hostport = authority[pos + 1 ..];
     }
-    const hp = try splitHostPortAlloc(allocator, hostport);
-    defer hp.deinit(allocator);
+    const hp = try splitHostPortText(hostport);
+    if (hp.host.len == 0 or password == null or password.?.len == 0) return error.InvalidUri;
+    const mport = try queryValueAlloc(allocator, query_main.query, "mport");
+    defer if (mport) |v| allocator.free(v);
+    const authority_ports = if (hp.port_text.len == 0) "443" else hp.port_text;
+    const ports = try normalizeHy2Ports(allocator, if (mport) |v| (if (v.len > 0) v else authority_ports) else authority_ports);
+    errdefer allocator.free(ports);
+    const first = ports[0 .. std.mem.indexOfAny(u8, ports, ",-") orelse ports.len];
     const name = if (parts.fragment.len > 0) try urlDecodeAlloc(allocator, parts.fragment) else try allocator.dupe(u8, hp.host);
     defer allocator.free(name);
 
-    var node = try baseNode(allocator, scheme, name, hp.host, hp.port, options);
-    node.password = if (password) |v| try allocator.dupe(u8, v) else null;
+    var node = try baseNode(allocator, scheme, name, hp.host, try parsePort(first), options);
+    errdefer node.deinit(allocator);
+    node.password = try urlDecodeAlloc(allocator, password.?);
+    for ([_][]const u8{ "hopInterval", "hop-interval", "hop_interval" }) |key| {
+        if (try queryValueAlloc(allocator, query_main.query, key)) |value| {
+            defer allocator.free(value);
+            if (value.len == 0) continue;
+            const text = if (std.mem.endsWith(u8, value, "s")) value[0 .. value.len - 1] else value;
+            if (std.mem.trim(u8, text, "0123456789").len != 0) return error.InvalidUri;
+            const interval = std.fmt.parseInt(u31, text, 10) catch return error.InvalidUri;
+            if (interval < 5) return error.InvalidUri;
+            node.hy2_hop_interval = interval;
+            break;
+        }
+    }
     if (try queryValueAlloc(allocator, query_main.query, "sni")) |v| node.sni = v;
     if (try queryValueAlloc(allocator, query_main.query, "obfs")) |v| node.obfs = v;
     if (try queryValueAlloc(allocator, query_main.query, "obfs-password")) |v| node.obfs_password = v;
@@ -3529,6 +3577,7 @@ fn parseHy2(allocator: std.mem.Allocator, scheme: []const u8, line: []const u8, 
     if (try queryBoolValue(query_main.query, "insecure")) |v| node.allow_insecure = v;
     if (try queryBoolValue(query_main.query, "allowInsecure")) |v| node.allow_insecure = v;
     if (options.include_raw) node.raw_uri = try allocator.dupe(u8, line);
+    node.hy2_ports = ports;
     return node;
 }
 
@@ -3615,6 +3664,12 @@ const HostPort = struct {
 };
 
 fn splitHostPortAlloc(allocator: std.mem.Allocator, hostport: []const u8) !HostPort {
+    const parts = try splitHostPortText(hostport);
+    const port = if (parts.port_text.len > 0) try parsePort(parts.port_text) else 443;
+    return .{ .host = try allocator.dupe(u8, parts.host), .port = port };
+}
+
+fn splitHostPortText(hostport: []const u8) !struct { host: []const u8, port_text: []const u8 } {
     var host: []const u8 = hostport;
     var port_text: []const u8 = "";
     if (hostport.len == 0) return error.InvalidUri;
@@ -3635,8 +3690,7 @@ fn splitHostPortAlloc(allocator: std.mem.Allocator, hostport: []const u8) !HostP
         }
     }
 
-    const port = if (port_text.len > 0) try parsePort(port_text) else 443;
-    return .{ .host = try allocator.dupe(u8, host), .port = port };
+    return .{ .host = host, .port_text = port_text };
 }
 
 fn parsePort(text: []const u8) !u16 {
@@ -4242,6 +4296,26 @@ test "inspect malformed base64 uri lines with trailing char" {
     const info = try detectContentInfo(allocator, src);
     defer allocator.free(info.content);
     try std.testing.expectEqual(InputKind.base64_uri_lines, info.kind);
+}
+
+test "Hysteria2 authority and mport preserve ports and hopping interval" {
+    const allocator = std.testing.allocator;
+    const options: Options = .{ .command = .parse_uri_lines };
+    const cases = [_]struct { uri: []const u8, ports: []const u8, first: u16, interval: ?u31 }{
+        .{ .uri = "hy2://auth@host", .ports = "443", .first = 443, .interval = null },
+        .{ .uri = "hy2://auth@host:446/#single", .ports = "446", .first = 446, .interval = null },
+        .{ .uri = "hy2://auth@host:440-449/?hopInterval=7s", .ports = "440-449", .first = 440, .interval = 7 },
+        .{ .uri = "hy2://auth@[2001:db8::1]:443/?mport=557%2C560-569&hop-interval=8", .ports = "557,560-569", .first = 557, .interval = 8 },
+    };
+    for (cases) |case| {
+        var node = try parseHy2(allocator, "hy2", case.uri, options);
+        defer node.deinit(allocator);
+        try std.testing.expectEqualStrings(case.ports, node.hy2_ports.?);
+        try std.testing.expectEqual(case.first, node.port);
+        try std.testing.expectEqual(case.interval, node.hy2_hop_interval);
+    }
+    try std.testing.expectError(error.InvalidUri, parseHy2(allocator, "hy2", "hy2://auth@host:50-40", options));
+    try std.testing.expectError(error.InvalidUri, parseHy2(allocator, "hy2", "hy2://auth@host:443/?hopInterval=4s", options));
 }
 
 test "parse ss link" {

@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const app_version = "0.1.22";
+const app_version = "0.1.23";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -237,7 +237,15 @@ const ParseResult = struct {
         };
     }
 
+    fn addOwnedNode(self: *ParseResult, allocator: std.mem.Allocator, node: NormalizedNode) !void {
+        var owned = node;
+        errdefer owned.deinit(allocator);
+        try self.nodes.append(allocator, owned);
+        self.valid_lines += 1;
+    }
+
     fn deinit(self: *ParseResult, allocator: std.mem.Allocator) void {
+        for (self.nodes.items) |*node| node.deinit(allocator);
         self.nodes.deinit(allocator);
     }
 };
@@ -2371,6 +2379,7 @@ fn detectContentInfo(allocator: std.mem.Allocator, raw: []const u8) !ContentInfo
 
 fn parseSubscription(allocator: std.mem.Allocator, raw: []const u8, options: Options) !ParseResult {
     var result = ParseResult.init(allocator);
+    errdefer result.deinit(allocator);
 
     const info = try detectContentInfo(allocator, raw);
     defer if (info.content.ptr != raw.ptr) allocator.free(info.content);
@@ -2398,6 +2407,7 @@ fn parseSubscription(allocator: std.mem.Allocator, raw: []const u8, options: Opt
                 }
 
                 const node = parseLine(allocator, line, options) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
                     error.UnsupportedScheme => {
                         result.ignored_lines += 1;
                         continue;
@@ -2408,8 +2418,7 @@ fn parseSubscription(allocator: std.mem.Allocator, raw: []const u8, options: Opt
                     },
                 };
 
-                try result.nodes.append(allocator, node);
-                result.valid_lines += 1;
+                try result.addOwnedNode(allocator, node);
             }
         },
     }
@@ -2479,6 +2488,7 @@ fn parseClashYamlIntoResult(allocator: std.mem.Allocator, content: []const u8, o
         idx = next_idx;
 
         const node = clashProxyToNormalizedNode(allocator, proxy, options) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
             error.UnsupportedScheme => {
                 result.ignored_lines += 1;
                 continue;
@@ -2488,8 +2498,7 @@ fn parseClashYamlIntoResult(allocator: std.mem.Allocator, content: []const u8, o
                 continue;
             },
         };
-        try result.nodes.append(allocator, node);
-        result.valid_lines += 1;
+        try result.addOwnedNode(allocator, node);
     }
 }
 
@@ -3038,6 +3047,7 @@ fn clashProxyToNormalizedNode(allocator: std.mem.Allocator, proxy: ClashProxy, o
             }
         }
         var node = try baseNode(allocator, "ss", name, server, port, options);
+        errdefer node.deinit(allocator);
         node.method = try allocator.dupe(u8, method);
         node.password = try allocator.dupe(u8, password);
         if (proxy.plugin_mode) |v| node.obfs = try allocator.dupe(u8, v);
@@ -3055,6 +3065,7 @@ fn clashProxyToNormalizedNode(allocator: std.mem.Allocator, proxy: ClashProxy, o
             }
         }
         var node = try baseNode(allocator, "trojan", name, server, port, options);
+        errdefer node.deinit(allocator);
         node.password = try allocator.dupe(u8, password);
         if (proxy.sni) |v| node.sni = try allocator.dupe(u8, v);
         if (proxy.fingerprint) |v| node.fingerprint = try allocator.dupe(u8, v);
@@ -3074,6 +3085,7 @@ fn clashProxyToNormalizedNode(allocator: std.mem.Allocator, proxy: ClashProxy, o
     if (stringEqualsIgnoreCase(proxy_type, "anytls")) {
         const password = proxy.password orelse return error.InvalidUri;
         var node = try baseNode(allocator, "anytls", name, server, port, options);
+        errdefer node.deinit(allocator);
         node.password = try allocator.dupe(u8, password);
         if (proxy.sni) |v| node.sni = try allocator.dupe(u8, v);
         if (proxy.skip_cert_verify) |v| node.allow_insecure = v;
@@ -3180,14 +3192,16 @@ fn parseSs(allocator: std.mem.Allocator, line: []const u8, options: Options) !No
     else
         hp.host;
     const raw_group = try queryValueAlloc(allocator, query_split.query, "group");
-    const group = if (raw_group) |v| try normalizeOptionalGroupAlloc(allocator, v, true) else null;
     defer if (raw_group) |v| allocator.free(v);
+    const group = if (raw_group) |v| try normalizeOptionalGroupAlloc(allocator, v, true) else null;
     defer if (group) |v| allocator.free(v);
 
-    var node = try baseNode(allocator, "ss", final_name, hp.host, hp.port, options);
+    var node_options = options;
+    if (group) |g| node_options.group = g;
+    var node = try baseNode(allocator, "ss", final_name, hp.host, hp.port, node_options);
+    errdefer node.deinit(allocator);
     node.method = try allocator.dupe(u8, method);
     node.password = try allocator.dupe(u8, password);
-    if (group) |g| node.group = try allocator.dupe(u8, g);
     if (plugin_value) |plugin_raw| {
         node.protocol = try allocator.dupe(u8, "plugin");
         if (std.mem.indexOf(u8, plugin_raw, "obfs=")) |_| {
@@ -3222,8 +3236,8 @@ fn parseSsr(allocator: std.mem.Allocator, line: []const u8, options: Options) !N
     const remarks = try decodeOptionalB64QueryValue(allocator, query, "remarks");
     defer if (remarks) |v| allocator.free(v);
     const raw_group = try decodeOptionalB64QueryValue(allocator, query, "group");
-    const group = if (raw_group) |v| try normalizeOptionalGroupAlloc(allocator, v, false) else null;
     defer if (raw_group) |v| allocator.free(v);
+    const group = if (raw_group) |v| try normalizeOptionalGroupAlloc(allocator, v, false) else null;
     defer if (group) |v| allocator.free(v);
     const obfsparam = try decodeOptionalB64QueryValue(allocator, query, "obfsparam");
     defer if (obfsparam) |v| allocator.free(v);
@@ -3231,8 +3245,10 @@ fn parseSsr(allocator: std.mem.Allocator, line: []const u8, options: Options) !N
     defer if (protoparam) |v| allocator.free(v);
 
     const final_name = if (remarks) |v| v else server;
-    var node = try baseNode(allocator, "ssr", final_name, server, port, options);
-    if (group) |v| node.group = try allocator.dupe(u8, v);
+    var node_options = options;
+    if (group) |g| node_options.group = g;
+    var node = try baseNode(allocator, "ssr", final_name, server, port, node_options);
+    errdefer node.deinit(allocator);
     node.protocol = try allocator.dupe(u8, protocol);
     node.method = try allocator.dupe(u8, method);
     node.password = try allocator.dupe(u8, password);
@@ -3265,6 +3281,7 @@ fn parseVmess(allocator: std.mem.Allocator, line: []const u8, options: Options) 
     const port = try parsePort(port_text);
 
     var node = try baseNode(allocator, "vmess", name, server, port, options);
+    errdefer node.deinit(allocator);
     if (try jsonObjectTextAlloc(allocator, obj, "id")) |v| node.uuid = v;
     if (try jsonObjectTextAlloc(allocator, obj, "aid")) |v| node.protocol_param = v;
     if (try jsonObjectTextAlloc(allocator, obj, "scy")) |v| node.method = v;
@@ -3305,19 +3322,20 @@ fn parseVmessUriEncoded(allocator: std.mem.Allocator, line: []const u8, options:
     defer allocator.free(name);
 
     var uuid: []const u8 = userinfo;
-    var method: ?[]u8 = null;
+    var method: ?[]const u8 = null;
     if (std.mem.indexOfScalar(u8, userinfo, ':')) |colon| {
         const candidate_method = userinfo[0..colon];
         const candidate_uuid = userinfo[colon + 1 ..];
         if (candidate_uuid.len > 0) {
             uuid = candidate_uuid;
-            method = try allocator.dupe(u8, candidate_method);
+            method = candidate_method;
         }
     }
 
     var node = try baseNode(allocator, "vmess", name, hp.host, hp.port, options);
+    errdefer node.deinit(allocator);
     node.uuid = try allocator.dupe(u8, uuid);
-    if (method) |m| node.method = m;
+    if (method) |m| node.method = try allocator.dupe(u8, m);
     if (try queryValueAlloc(allocator, query_main.query, "network")) |v| node.network = v;
     if (try queryValueAlloc(allocator, query_main.query, "type")) |v| node.protocol = v;
     if (try queryValueAlloc(allocator, query_main.query, "wsPath")) |v| node.path = v;
@@ -3424,6 +3442,7 @@ fn parseTrojan(allocator: std.mem.Allocator, line: []const u8, options: Options)
     defer allocator.free(name);
 
     var node = try baseNode(allocator, "trojan", name, hp.host, hp.port, options);
+    errdefer node.deinit(allocator);
     node.password = try allocator.dupe(u8, password);
     if (try queryValueAlloc(allocator, query_main.query, "sni")) |v| node.sni = v;
     if (try queryValueAlloc(allocator, query_main.query, "peer")) |v| {
@@ -3621,6 +3640,7 @@ fn parseAnyTls(allocator: std.mem.Allocator, line: []const u8, options: Options)
     defer allocator.free(name);
 
     var node = try baseNode(allocator, "anytls", name, hp.host, hp.port, options);
+    errdefer node.deinit(allocator);
     node.password = try urlDecodeAlloc(allocator, password);
     if (try queryValueAlloc(allocator, query_main.query, "sni")) |value| node.sni = value;
     if (try queryBoolValue(query_main.query, "insecure")) |value| node.allow_insecure = value;
@@ -3632,14 +3652,18 @@ fn parseAnyTls(allocator: std.mem.Allocator, line: []const u8, options: Options)
 }
 
 fn baseNode(allocator: std.mem.Allocator, scheme: []const u8, name: []const u8, server: []const u8, port: u16, options: Options) !NormalizedNode {
-    return .{
+    var node = NormalizedNode{
         .scheme = try allocator.dupe(u8, scheme),
-        .name = try allocator.dupe(u8, name),
-        .server = try allocator.dupe(u8, server),
+        .name = "",
+        .server = "",
         .port = port,
-        .group = if (options.group) |v| try allocator.dupe(u8, v) else null,
-        .source_tag = if (options.source_tag) |v| try allocator.dupe(u8, v) else null,
     };
+    errdefer node.deinit(allocator);
+    node.name = try allocator.dupe(u8, name);
+    node.server = try allocator.dupe(u8, server);
+    if (options.group) |v| node.group = try allocator.dupe(u8, v);
+    if (options.source_tag) |v| node.source_tag = try allocator.dupe(u8, v);
+    return node;
 }
 
 fn detectScheme(line: []const u8) ?[]const u8 {
@@ -4496,6 +4520,38 @@ test "parse vmess link" {
     try std.testing.expectEqualStrings("vmess", node.scheme);
     try std.testing.expectEqualStrings("VMESS", node.name);
     try std.testing.expectEqualStrings("example.com", node.server);
+}
+
+test "subscription owns URI nodes with an explicit and a default group" {
+    const allocator = std.testing.allocator;
+    const sample = "ss://aes-128-gcm:pass@example.org:443/?group=bGluaw==#ss\n" ++
+        "naive+https://u:p@example.com/#naive\n";
+    var result = try parseSubscription(allocator, sample, .{ .command = .parse_uri_lines, .group = "default" });
+    defer result.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), result.valid_lines);
+    try std.testing.expectEqualStrings("link", result.nodes.items[0].group.?);
+    try std.testing.expectEqualStrings("default", result.nodes.items[1].group.?);
+}
+
+test "subscription releases nodes when a later Clash block fails" {
+    const sample = "proxies:\n" ++
+        "  - {name: first, type: anytls, server: example.com, port: 443, password: test}\n" ++
+        "  - {name: unfinished\n";
+    try std.testing.expectError(error.InvalidUri, parseSubscription(std.testing.allocator, sample, .{ .command = .parse_uri_lines }));
+}
+
+test "Clash result owns all node fields across allocation failures" {
+    const S = struct {
+        fn parse(allocator: std.mem.Allocator) !void {
+            const sample = "proxies:\n" ++
+                "  - {name: first, type: anytls, server: example.com, port: 443, password: test}\n" ++
+                "  - {name: second, type: ss, server: example.org, port: 80, cipher: aes-128-gcm, password: test}\n";
+            var result = try parseSubscription(allocator, sample, .{ .command = .parse_uri_lines, .source_tag = "test", .group = "group" });
+            defer result.deinit(allocator);
+            try std.testing.expectEqual(@as(usize, 2), result.nodes.items.len);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, S.parse, .{});
 }
 
 test "parse clash yaml ss2022 flow proxy" {

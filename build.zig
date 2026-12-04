@@ -29,5 +29,5 @@ pub fn build(b: *std.Build) void {
 
     const tests = b.addTest(.{ .root_module = root_module });
     const test_step = b.step("test", "Run sub-tool tests");
-    test_step.dependOn(&tests.step);
+    test_step.dependOn(&b.addRunArtifact(tests).step);
 }

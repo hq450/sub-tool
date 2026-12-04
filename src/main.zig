@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const app_version = "0.1.21";
+const app_version = "0.1.22";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -3461,8 +3461,9 @@ fn parseNaive(allocator: std.mem.Allocator, scheme: []const u8, line: []const u8
     defer allocator.free(name);
 
     var node = try baseNode(allocator, scheme, name, hp.host, hp.port, options);
-    node.username = try allocator.dupe(u8, username);
-    node.password = try allocator.dupe(u8, password);
+    errdefer node.deinit(allocator);
+    node.username = try urlDecodeAlloc(allocator, username);
+    node.password = try urlDecodeAlloc(allocator, password);
     node.protocol = try allocator.dupe(u8, scheme["naive+".len..]);
     if (try queryValueAlloc(allocator, query_main.query, "sni")) |v| node.sni = v;
     if (try queryBoolValue(query_main.query, "insecure")) |v| node.allow_insecure = v;
@@ -4334,6 +4335,21 @@ test "inspect malformed base64 uri lines with trailing char" {
     const info = try detectContentInfo(allocator, src);
     defer allocator.free(info.content);
     try std.testing.expectEqual(InputKind.base64_uri_lines, info.kind);
+}
+
+test "Naive URI decodes username and password exactly once" {
+    const allocator = std.testing.allocator;
+    const options = Options{ .command = .parse_uri_lines, .format = .fancyss };
+    for ([_][]const u8{ "naive+https", "naive+quic" }) |scheme| {
+        const uri = try std.fmt.allocPrint(allocator, "{s}://%20u%40%3A+%2541%20:%20p%3A%40%2B%2525%20%20%27%20@[2001:db8::1]:8443/#test", .{scheme});
+        defer allocator.free(uri);
+        var node = try parseNaive(allocator, scheme, uri, options);
+        defer node.deinit(allocator);
+        try std.testing.expectEqualStrings(" u@:+%41 ", node.username.?);
+        try std.testing.expectEqualStrings(" p:@+%25  ' ", node.password.?);
+        try std.testing.expectEqualStrings("2001:db8::1", node.server);
+        try std.testing.expectEqual(@as(u16, 8443), node.port);
+    }
 }
 
 test "Xray form query objects survive VLESS and VMess AEAD imports" {

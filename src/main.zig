@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const app_version = "0.1.24";
+const app_version = "0.1.25";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -1919,8 +1919,8 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
         const ai = effectiveAllowInsecure(node, options);
         const alpn_h2 = try hasToken(allocator, node.alpn, "h2");
         const alpn_http = try hasToken(allocator, node.alpn, "http/1.1");
-        const network = node.network orelse "tcp";
-        const security = node.security orelse "none";
+        const network = nonEmptyOr(node.network, "tcp");
+        const security = nonEmptyOr(node.security, "none");
         const mode_value = try rawUriQueryValueAlloc(allocator, node, "mode");
         defer if (mode_value) |v| allocator.free(v);
         const authority_value = try rawUriQueryValueAlloc(allocator, node, "authority");
@@ -1941,12 +1941,14 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
             break :blk node.path;
         };
         const headtype = node.protocol;
+        const alter_id = if (std.mem.eql(u8, node.scheme, "vmess")) try rawUriQueryValueAlloc(allocator, node, "alterId") else null;
+        defer if (alter_id) |v| allocator.free(v);
         const x_grpc_mode = if (std.mem.eql(u8, network, "grpc")) (mode_value orelse "gun") else null;
         const x_xhttp_mode = if (std.mem.eql(u8, network, "xhttp")) mode_value else null;
         const explicit_seed = try rawUriQueryValueAlloc(allocator, node, "seed");
         defer if (explicit_seed) |v| allocator.free(v);
         const kcp_seed = if (std.mem.eql(u8, network, "kcp")) (explicit_seed orelse path_value) else null;
-        const encryption = if (node.method) |v| v else if (std.mem.eql(u8, node.scheme, "vmess")) "auto" else "none";
+        const encryption = nonEmptyOr(node.method, if (std.mem.eql(u8, node.scheme, "vmess")) "auto" else "none");
 
         try jsonFieldMaybeString(writer, &first, "group", group_hash);
         try jsonFieldMaybeString(writer, &first, "mode", options.mode);
@@ -1954,18 +1956,18 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
         try jsonFieldPort(writer, &first, "port", node.port);
         try jsonFieldString(writer, &first, "server", node.server);
         try jsonFieldString(writer, &first, "type", "4");
-        try jsonFieldMaybeString(writer, &first, "xray_alterid", if (std.mem.eql(u8, node.scheme, "vmess")) (try rawUriQueryValueAlloc(allocator, node, "alterId") orelse "") else null);
+        try jsonFieldString(writer, &first, "xray_alterid", nonEmptyOr(alter_id, "0"));
         try jsonFieldString(writer, &first, "xray_encryption", encryption);
         try jsonFieldMaybeString(writer, &first, "xray_fingerprint", node.fingerprint);
         try jsonFieldMaybeString(writer, &first, "xray_flow", node.flow);
-        try jsonFieldMaybeString(writer, &first, "xray_grpc_mode", x_grpc_mode);
+        try jsonFieldString(writer, &first, "xray_grpc_mode", nonEmptyOr(x_grpc_mode, "gun"));
         try jsonFieldMaybeString(writer, &first, "xray_grpc_authority", authority_value);
-        try jsonFieldMaybeString(writer, &first, "xray_xhttp_mode", x_xhttp_mode);
+        try jsonFieldString(writer, &first, "xray_xhttp_mode", nonEmptyOr(x_xhttp_mode, "auto"));
         try jsonFieldMaybeString(writer, &first, "xray_xhttp_extra", node.xhttp_extra);
         try jsonFieldMaybeString(writer, &first, "xray_fm", node.finalmask);
-        try jsonFieldMaybeString(writer, &first, "xray_headtype_kcp", if (std.mem.eql(u8, network, "kcp")) (headtype orelse "none") else null);
-        try jsonFieldMaybeString(writer, &first, "xray_headtype_quic", if (std.mem.eql(u8, network, "quic")) (headtype orelse "none") else null);
-        try jsonFieldMaybeString(writer, &first, "xray_headtype_tcp", if (std.mem.eql(u8, network, "tcp")) (headtype orelse "none") else null);
+        try jsonFieldString(writer, &first, "xray_headtype_kcp", if (std.mem.eql(u8, network, "kcp")) nonEmptyOr(headtype, "none") else "none");
+        try jsonFieldString(writer, &first, "xray_headtype_quic", if (std.mem.eql(u8, network, "quic")) nonEmptyOr(headtype, "none") else "none");
+        try jsonFieldString(writer, &first, "xray_headtype_tcp", if (std.mem.eql(u8, network, "tcp")) nonEmptyOr(headtype, "none") else "none");
         try jsonFieldMaybeString(writer, &first, "xray_kcp_seed", kcp_seed);
         try jsonFieldString(writer, &first, "xray_network", network);
         try jsonFieldMaybeString(writer, &first, "xray_network_host", host_value);
@@ -2139,6 +2141,12 @@ fn jsonFieldString(writer: anytype, first: *bool, key: []const u8, value: []cons
     try writer.writeAll(":");
     try writeJsonString(writer, value);
 }
+
+fn nonEmptyOr(value: ?[]const u8, fallback: []const u8) []const u8 {
+    const text = value orelse return fallback;
+    return if (text.len > 0) text else fallback;
+}
+
 
 fn jsonFieldMaybeString(writer: anytype, first: *bool, key: []const u8, value: ?[]const u8) !void {
     if (value) |v| {
@@ -4877,4 +4885,29 @@ test "XDRIVE requires an explicit authority and ignores transport names in fragm
         try std.testing.expect(xdriveSkip(line, 1).?.missing.contains(.@"地址/端口"));
     }
     try std.testing.expect(xdriveSkip("vless://u@host:443#remark?type=xdrive", 1) == null);
+}
+
+test "Xray fancyss records contain storage defaults and keep explicit transport values" {
+    const a = std.testing.allocator;
+    const opts = Options{ .command = .parse_uri_lines, .format = .fancyss, .mode = "2" };
+    for ([_]struct { uri: []const u8, grpc: []const u8, xhttp: []const u8, tcp: []const u8, aid: []const u8 }{
+        .{ .uri = "vless://u@host:443#one", .grpc = "gun", .xhttp = "auto", .tcp = "none", .aid = "0" },
+        .{ .uri = "vless://u@host:443?type=grpc&mode=multi", .grpc = "multi", .xhttp = "auto", .tcp = "none", .aid = "0" },
+        .{ .uri = "vless://u@host:443?type=xhttp&mode=stream-up", .grpc = "gun", .xhttp = "stream-up", .tcp = "none", .aid = "0" },
+        .{ .uri = "vmess://u@host:443?type=tcp&headerType=http&alterId=3", .grpc = "gun", .xhttp = "auto", .tcp = "http", .aid = "3" },
+    }) |case| {
+        var node = try parseLine(a, case.uri, opts);
+        defer node.deinit(a);
+        const json = (try buildFancyssNodeJsonAlloc(a, node, opts)).?;
+        defer a.free(json);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectEqualStrings(case.grpc, obj.get("xray_grpc_mode").?.string);
+        try std.testing.expectEqualStrings(case.xhttp, obj.get("xray_xhttp_mode").?.string);
+        try std.testing.expectEqualStrings(case.aid, obj.get("xray_alterid").?.string);
+        try std.testing.expectEqualStrings(case.tcp, obj.get("xray_headtype_tcp").?.string);
+        try std.testing.expectEqualStrings("none", obj.get("xray_headtype_kcp").?.string);
+        try std.testing.expectEqualStrings("none", obj.get("xray_headtype_quic").?.string);
+    }
 }

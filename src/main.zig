@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const app_version = "0.1.25";
+const app_version = "0.1.26";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -97,7 +97,54 @@ const Options = struct {
     log_output: ?[]const u8 = null,
 };
 
+const anytls_option_specs = [_]struct { field: []const u8, name: []const u8, min: u32, max: u32 }{
+    .{ .field = "no_reuse", .name = "disable-reuse", .min = 0, .max = 1 },
+    .{ .field = "dial_timeout", .name = "dial-timeout", .min = 1, .max = 3600 },
+    .{ .field = "idle_check", .name = "idle-session-check-interval", .min = 6, .max = 86400 },
+    .{ .field = "idle_timeout", .name = "idle-session-timeout", .min = 6, .max = 86400 },
+    .{ .field = "min_idle", .name = "min-idle-session", .min = 0, .max = 32 },
+};
+const AnyTlsOptions = struct {
+    no_reuse: ?u32 = null,
+    dial_timeout: ?u32 = null,
+    idle_check: ?u32 = null,
+    idle_timeout: ?u32 = null,
+    min_idle: ?u32 = null,
+    fn set(self: *AnyTlsOptions, key: []const u8, value: []const u8) !bool {
+        inline for (anytls_option_specs) |opt| {
+            if (std.ascii.eqlIgnoreCase(key, opt.name)) {
+                if (value.len == 0) return true;
+                if (comptime std.mem.eql(u8, opt.field, "no_reuse")) {
+                    if (stringInAnyTls(value, &.{ "1", "true", "yes", "on" })) self.no_reuse = 1 else if (stringInAnyTls(value, &.{ "0", "false", "no", "off" })) self.no_reuse = null else return error.InvalidUri;
+                } else {
+                    const digits = value;
+                    const text = if (!std.mem.eql(u8, opt.field, "min_idle") and std.mem.endsWith(u8, digits, "s")) digits[0 .. digits.len - 1] else digits;
+                    for (text) |c| if (!std.ascii.isDigit(c)) return error.InvalidUri;
+                    const n = std.fmt.parseUnsigned(u32, text, 10) catch return error.InvalidUri;
+                    if (n < opt.min or n > opt.max) return error.InvalidUri;
+                    @field(self, opt.field) = n;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+    fn present(self: AnyTlsOptions) bool {
+        inline for (anytls_option_specs) |opt| {
+            if (@field(self, opt.field) != null) return true;
+        }
+        return false;
+    }
+};
+fn stringInAnyTls(v: []const u8, choices: []const []const u8) bool {
+    for (choices) |c| {
+        if (std.ascii.eqlIgnoreCase(v, c)) return true;
+    }
+    return false;
+}
+
 const NormalizedNode = struct {
+    anytls_options: ?AnyTlsOptions = null,
     scheme: []const u8,
     name: []const u8,
     server: []const u8,
@@ -173,6 +220,8 @@ const NormalizedNode = struct {
 };
 
 const ClashProxy = struct {
+    anytls_options: AnyTlsOptions = .{},
+    invalid_anytls_option: bool = false,
     name: ?[]u8 = null,
     proxy_type: ?[]u8 = null,
     server: ?[]u8 = null,
@@ -2098,6 +2147,7 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
         try jsonFieldMaybeString(writer, &first, "hy2_ai", if (ai) "1" else null);
         try jsonFieldMaybeString(writer, &first, "hy2_pcs", node.public_key);
         try jsonFieldMaybeString(writer, &first, "hy2_sni", node.sni);
+
         try jsonFieldMaybeString(writer, &first, "hy2_vcn", vcn_value);
         try jsonFieldString(writer, &first, "hy2_obfs", hy2ObfsValue(node.obfs));
         try jsonFieldMaybeString(writer, &first, "hy2_obfs_pass", node.obfs_password);
@@ -2119,6 +2169,14 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
         try jsonFieldMaybeString(writer, &first, "anytls_pass", node.password);
         try jsonFieldMaybeString(writer, &first, "anytls_sni", node.sni);
         try jsonFieldMaybeString(writer, &first, "anytls_ai", if (ai) "1" else null);
+        if (node.anytls_options) |extra| {
+            inline for (anytls_option_specs) |opt| {
+                if (@field(extra, opt.field)) |n| {
+                    var buf: [16]u8 = undefined;
+                    try jsonFieldString(writer, &first, "anytls_" ++ opt.field, try std.fmt.bufPrint(&buf, "{d}", .{n}));
+                }
+            }
+        }
     } else {
         return null;
     }
@@ -2146,7 +2204,6 @@ fn nonEmptyOr(value: ?[]const u8, fallback: []const u8) []const u8 {
     const text = value orelse return fallback;
     return if (text.len > 0) text else fallback;
 }
-
 
 fn jsonFieldMaybeString(writer: anytype, first: *bool, key: []const u8, value: ?[]const u8) !void {
     if (value) |v| {
@@ -3014,6 +3071,13 @@ fn assignClashProxyScalar(allocator: std.mem.Allocator, proxy: *ClashProxy, sect
 
     switch (section) {
         .root => {
+            if (proxy.anytls_options.set(key, value) catch blk: {
+                proxy.invalid_anytls_option = true;
+                break :blk true;
+            }) {
+                allocator.free(value);
+                return;
+            }
             if (stringEqualsIgnoreCase(key, "name")) {
                 setOwnedOptionalString(allocator, &proxy.name, value);
                 return;
@@ -3184,6 +3248,8 @@ fn clashProxyToNormalizedNode(allocator: std.mem.Allocator, proxy: ClashProxy, o
         const password = proxy.password orelse return error.InvalidUri;
         var node = try baseNode(allocator, "anytls", name, server, port, options);
         errdefer node.deinit(allocator);
+        if (proxy.invalid_anytls_option) return error.InvalidUri;
+        if (proxy.anytls_options.present()) node.anytls_options = proxy.anytls_options;
         node.password = try allocator.dupe(u8, password);
         if (proxy.sni) |v| node.sni = try allocator.dupe(u8, v);
         if (proxy.skip_cert_verify) |v| node.allow_insecure = v;
@@ -3729,9 +3795,9 @@ fn parseAnyTls(allocator: std.mem.Allocator, line: []const u8, options: Options)
     const parts = splitFragment(body);
     const query_main = splitQuery(parts.before);
     const authority = std.mem.trimRight(u8, query_main.before, "/");
-    const at = std.mem.lastIndexOfScalar(u8, authority, '@') orelse return error.InvalidUri;
-    const password = authority[0..at];
-    const hostport = authority[at + 1 ..];
+    const at = std.mem.lastIndexOfScalar(u8, authority, '@');
+    const hostport = if (at) |i| authority[i + 1 ..] else authority;
+    const password = if (at) |i| authority[0..i] else "";
     const hp = try splitHostPortAlloc(allocator, hostport);
     defer hp.deinit(allocator);
     const name = if (parts.fragment.len > 0) try urlDecodeAlloc(allocator, parts.fragment) else try allocator.dupe(u8, hp.host);
@@ -3739,12 +3805,21 @@ fn parseAnyTls(allocator: std.mem.Allocator, line: []const u8, options: Options)
 
     var node = try baseNode(allocator, "anytls", name, hp.host, hp.port, options);
     errdefer node.deinit(allocator);
-    node.password = try urlDecodeAlloc(allocator, password);
+    node.password = if (password.len > 0) try urlDecodeAlloc(allocator, password) else try tuicQuery(allocator, query_main.query, &.{ "password", "passwd", "token" });
+    if (node.password == null or node.password.?.len == 0) return error.InvalidUri;
     if (try queryValueAlloc(allocator, query_main.query, "sni")) |value| node.sni = value;
     if (try queryBoolValue(query_main.query, "insecure")) |value| node.allow_insecure = value;
     if (try queryBoolValue(query_main.query, "allowInsecure")) |value| node.allow_insecure = value;
     if (try queryBoolValue(query_main.query, "allow_insecure")) |value| node.allow_insecure = value;
     if (try queryBoolValue(query_main.query, "skip_cert_verify")) |value| node.allow_insecure = value;
+    var extra = AnyTlsOptions{};
+    inline for (anytls_option_specs) |opt| {
+        if (try queryValueAlloc(allocator, query_main.query, opt.name)) |v| {
+            defer allocator.free(v);
+            _ = try extra.set(opt.name, v);
+        }
+    }
+    if (extra.present()) node.anytls_options = extra;
     if (options.include_raw) node.raw_uri = try allocator.dupe(u8, line);
     return node;
 }

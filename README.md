@@ -84,6 +84,8 @@ sub-tool version
 - `hysteria2`
 - `anytls`
 
+VLESS 的 `type=xdrive` 扩展使用完整客户端 JSON 导入。独立 CLI 会逐行跳过此类 URI，将行号、缺少的字段名或“无法无损导入”写入 stderr，其余有效链接继续输出。启用日志时，同样的提示会进入 `--log-output`。如果没有可解析的节点且包含 XDRIVE URI，`parse-uri-lines` 返回非零并保留原输出文件。`summary` 将缺参链接计入 `invalid_lines`，参数齐全但不支持的链接计入 `ignored_lines`。
+
 当前也支持解析 `Clash/Mihomo YAML` 订阅中的 `proxies` 节点，现阶段至少包括：
 
 - `ss`

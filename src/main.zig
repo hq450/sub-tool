@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const app_version = "0.1.23";
+const app_version = "0.1.24";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -222,8 +222,68 @@ const ContentInfo = struct {
     content: []const u8,
 };
 
+// Store only field names and line numbers: a storage URI may contain credentials.
+const XdriveField = enum { UUID, @"地址/端口", encryption, xdriveSettings, mux };
+const XdriveSkip = struct {
+    line: usize,
+    missing: std.EnumSet(XdriveField),
+
+    fn write(self: XdriveSkip, writer: anytype) !void {
+        try writer.print("XDRIVE 第 {d} 行已跳过。", .{self.line});
+        if (self.missing.count() == 0) {
+            try writer.writeAll("当前无法无损导入此 URI 扩展。");
+        } else {
+            try writer.writeAll("链接缺少");
+            var fields = self.missing.iterator();
+            while (fields.next()) |field| try writer.print(" {s}", .{@tagName(field)});
+            try writer.writeAll("。");
+        }
+        try writer.writeAll("请使用完整客户端出站 JSON 或 XDRIVE 表单。\n");
+    }
+};
+
+fn queryTokenIs(encoded: []const u8, comptime token: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(encoded, token)) return true;
+    var buf: [token.len * 3]u8 = undefined;
+    if (encoded.len > buf.len or std.mem.indexOfScalar(u8, encoded, '%') == null) return false;
+    return std.ascii.eqlIgnoreCase(std.Uri.percentDecodeBackwards(&buf, encoded), token);
+}
+
+fn xdriveSkip(line: []const u8, line_number: usize) ?XdriveSkip {
+    const prefix = "vless://";
+    if (!std.ascii.startsWithIgnoreCase(line, prefix)) return null;
+    const uri = splitQuery(splitFragment(line[prefix.len..]).before);
+    var missing = std.EnumSet(XdriveField).initFull();
+    var is_xdrive = false;
+    var params = std.mem.tokenizeScalar(u8, uri.query, '&');
+    while (params.next()) |param| {
+        const eq = std.mem.indexOfScalar(u8, param, '=') orelse continue;
+        const key = param[0..eq];
+        const value = param[eq + 1 ..];
+        if (value.len == 0) continue;
+        if (queryTokenIs(key, "type") and queryTokenIs(value, "xdrive")) is_xdrive = true;
+        if (queryTokenIs(key, "encryption") and !queryTokenIs(value, "none")) missing.remove(.encryption);
+        if (queryTokenIs(key, "xdriveSettings")) missing.remove(.xdriveSettings);
+        if (queryTokenIs(key, "mux")) missing.remove(.mux);
+    }
+    if (!is_xdrive) return null;
+
+    var endpoint = uri.before;
+    if (std.mem.indexOfScalar(u8, endpoint, '@')) |at| {
+        if (at != 0) missing.remove(.UUID);
+        endpoint = endpoint[at + 1 ..];
+    }
+    if (splitHostPortText(endpoint)) |hp| {
+        if (hp.host.len != 0 and std.mem.indexOfAny(u8, hp.host, "[]@") == null and
+            hp.port_text.len != 0 and std.mem.indexOfNone(u8, hp.port_text, "0123456789") == null and
+            (parsePort(hp.port_text) catch 0) != 0) missing.remove(.@"地址/端口");
+    } else |_| {}
+    return .{ .line = line_number, .missing = missing };
+}
+
 const ParseResult = struct {
     nodes: std.ArrayList(NormalizedNode),
+    xdrive_skips: std.ArrayList(XdriveSkip) = .empty,
     total_lines: usize = 0,
     uri_lines: usize = 0,
     valid_lines: usize = 0,
@@ -244,9 +304,14 @@ const ParseResult = struct {
         self.valid_lines += 1;
     }
 
+    fn writeXdriveSkips(self: *const ParseResult, writer: anytype) !void {
+        for (self.xdrive_skips.items) |notice| try notice.write(writer);
+    }
+
     fn deinit(self: *ParseResult, allocator: std.mem.Allocator) void {
         for (self.nodes.items) |*node| node.deinit(allocator);
         self.nodes.deinit(allocator);
+        self.xdrive_skips.deinit(allocator);
     }
 };
 
@@ -502,6 +567,12 @@ fn runParseUriLines(allocator: std.mem.Allocator, options: Options) !void {
     var result = try parseSubscription(allocator, raw, options);
     defer result.deinit(allocator);
 
+    try result.writeXdriveSkips(std.fs.File.stderr().deprecatedWriter());
+    if (result.xdrive_skips.items.len != 0 and result.nodes.items.len == 0) {
+        try writeParseLogFile(options, &result);
+        return error.NoImportableNodes;
+    }
+
     const writer_file = if (options.output) |path|
         try std.fs.cwd().createFile(path, .{ .truncate = true })
     else
@@ -653,11 +724,16 @@ fn runParseUriLines(allocator: std.mem.Allocator, options: Options) !void {
         },
     }
 
-    if (options.log_output) |path| {
-        var log_file = try std.fs.cwd().createFile(path, .{ .truncate = true });
-        defer log_file.close();
-        try writeParseLogs(log_file.deprecatedWriter(), result.nodes.items, options.log_level);
-    }
+    try writeParseLogFile(options, &result);
+}
+
+fn writeParseLogFile(options: Options, result: *const ParseResult) !void {
+    const path = options.log_output orelse return;
+    var log_file = try std.fs.cwd().createFile(path, .{ .truncate = true });
+    defer log_file.close();
+    const writer = log_file.deprecatedWriter();
+    if (options.log_level != .none) try result.writeXdriveSkips(writer);
+    try writeParseLogs(writer, result.nodes.items, options.log_level);
 }
 
 fn schemeSummaryKey(node: NormalizedNode) []const u8 {
@@ -778,6 +854,7 @@ fn runSummary(allocator: std.mem.Allocator, options: Options) !void {
     var result = try parseSubscription(allocator, raw, options);
     defer result.deinit(allocator);
 
+    try result.writeXdriveSkips(std.fs.File.stderr().deprecatedWriter());
     var scheme_counts = std.StringHashMap(usize).init(allocator);
     defer scheme_counts.deinit();
 
@@ -2350,7 +2427,7 @@ fn detectContentInfo(allocator: std.mem.Allocator, raw: []const u8) !ContentInfo
             allocator.free(decoded);
             return .{ .kind = .empty, .content = try allocator.dupe(u8, normalized) };
         }
-        if (looksLikeUriLines(decoded)) {
+        if (looksLikeUriLines(decoded_trimmed)) {
             return .{ .kind = .base64_uri_lines, .content = decoded };
         }
         if (looksLikeClashYaml(decoded_trimmed)) {
@@ -2393,9 +2470,16 @@ fn parseSubscription(allocator: std.mem.Allocator, raw: []const u8, options: Opt
     switch (info.kind) {
         .clash_yaml => try parseClashYamlIntoResult(allocator, info.content, options, &result),
         else => {
-            var lines = std.mem.tokenizeAny(u8, info.content, "\r\n");
-            while (lines.next()) |line_raw| {
-                const line = std.mem.trim(u8, line_raw, " \t");
+            // Keep physical line numbers, including empty lines and CRLF, in diagnostics.
+            var rest = if (info.kind == .uri_lines) raw else info.content;
+            var line_number: usize = 0;
+            while (rest.len != 0) {
+                line_number += 1;
+                const end = std.mem.indexOfAny(u8, rest, "\r\n") orelse rest.len;
+                const line = std.mem.trim(u8, trimBom(std.mem.trim(u8, rest[0..end], " \t")), " \t");
+                rest = rest[end..];
+                if (std.mem.startsWith(u8, rest, "\r")) rest = rest[1..];
+                if (std.mem.startsWith(u8, rest, "\n")) rest = rest[1..];
                 if (line.len == 0) continue;
                 result.total_lines += 1;
                 if (line[0] == '#') {
@@ -2404,6 +2488,12 @@ fn parseSubscription(allocator: std.mem.Allocator, raw: []const u8, options: Opt
                 }
                 if (detectScheme(line) != null) {
                     result.uri_lines += 1;
+                }
+
+                if (xdriveSkip(line, line_number)) |notice| {
+                    try result.xdrive_skips.append(allocator, notice);
+                    if (notice.missing.count() != 0) result.invalid_lines += 1 else result.ignored_lines += 1;
+                    continue;
                 }
 
                 const node = parseLine(allocator, line, options) catch |err| switch (err) {
@@ -3115,7 +3205,7 @@ fn parseLine(allocator: std.mem.Allocator, line: []const u8, options: Options) !
         }
         return parseVmess(allocator, line, options);
     }
-    if (std.mem.eql(u8, scheme, "vless")) return parseVlessLike(allocator, "vless", line, options);
+    if (std.ascii.eqlIgnoreCase(scheme, "vless")) return parseVlessLike(allocator, "vless", line, options);
     if (std.mem.eql(u8, scheme, "trojan")) return parseTrojan(allocator, line, options);
     if (std.mem.eql(u8, scheme, "naive+https") or std.mem.eql(u8, scheme, "naive+quic")) return parseNaive(allocator, scheme, line, options);
     if (std.mem.eql(u8, scheme, "tuic")) return parseTuic(allocator, line, options);
@@ -3676,7 +3766,7 @@ fn detectScheme(line: []const u8) ?[]const u8 {
 fn requireBody(line: []const u8, expected_scheme: []const u8) ![]const u8 {
     const prefix = try std.fmt.allocPrint(std.heap.c_allocator, "{s}://", .{expected_scheme});
     defer std.heap.c_allocator.free(prefix);
-    if (!std.mem.startsWith(u8, line, prefix)) return error.InvalidUri;
+    if (!std.ascii.startsWithIgnoreCase(line, prefix)) return error.InvalidUri;
     return line[prefix.len..];
 }
 
@@ -3995,7 +4085,7 @@ fn isSupportedScheme(scheme: []const u8) bool {
     return std.mem.eql(u8, scheme, "ss") or
         std.mem.eql(u8, scheme, "ssr") or
         std.mem.eql(u8, scheme, "vmess") or
-        std.mem.eql(u8, scheme, "vless") or
+        std.ascii.eqlIgnoreCase(scheme, "vless") or
         std.mem.eql(u8, scheme, "trojan") or
         std.mem.eql(u8, scheme, "naive+https") or
         std.mem.eql(u8, scheme, "naive+quic") or
@@ -4747,4 +4837,44 @@ test "extract html redirect target" {
         defer if (value) |v| allocator.free(v);
         try std.testing.expectEqualStrings("https://bigairport.icu/api/v1/client/subscribe?token=1&js=2", value.?);
     }
+}
+
+test "XDRIVE links give redacted physical line numbers and keep mixed subscriptions" {
+    const allocator = std.testing.allocator;
+    const sample = "\r\n# comment\r\n" ++
+        "vless://u@host:443?t%79pe=%58drive&encryption=NONE#secret-remark\r\n\r\n" ++
+        "VLESS://account-secret@[2001:db8::1]:443?TYPE=xDRIVE&encryption=secret-key&xdriveSettings=credential&mux=1\n" ++
+        "vless://regular@example.org:443?type=tcp#contains-?type=xdrive";
+    const encoded = try allocator.alloc(u8, std.base64.standard.Encoder.calcSize(sample.len));
+    defer allocator.free(encoded);
+    _ = std.base64.standard.Encoder.encode(encoded, sample);
+    for ([_][]const u8{ sample, encoded }) |payload| {
+        var result = try parseSubscription(allocator, payload, .{ .command = .parse_uri_lines });
+        defer result.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), result.valid_lines);
+        try std.testing.expectEqual(@as(usize, 1), result.invalid_lines);
+        try std.testing.expectEqual(@as(usize, 2), result.ignored_lines);
+        try std.testing.expectEqualStrings("regular", result.nodes.items[0].uuid.?);
+        try std.testing.expectEqual(@as(usize, 2), result.xdrive_skips.items.len);
+        var notices = std.Io.Writer.Allocating.init(allocator);
+        defer notices.deinit();
+        for (result.xdrive_skips.items) |notice| try notice.write(&notices.writer);
+        try std.testing.expectEqualStrings(
+            "XDRIVE 第 3 行已跳过。链接缺少 encryption xdriveSettings mux。请使用完整客户端出站 JSON 或 XDRIVE 表单。\n" ++
+                "XDRIVE 第 5 行已跳过。当前无法无损导入此 URI 扩展。请使用完整客户端出站 JSON 或 XDRIVE 表单。\n",
+            notices.written(),
+        );
+    }
+}
+
+test "XDRIVE requires an explicit authority and ignores transport names in fragments" {
+    const no_user = xdriveSkip("vless://host:443?type=xdrive", 1).?;
+    try std.testing.expect(no_user.missing.contains(.UUID));
+    try std.testing.expect(!no_user.missing.contains(.@"地址/端口"));
+    for ([_][]const u8{ "host", ":443", "host:0", "host:65536", "[]:443", "[::1]" }) |hp| {
+        const line = try std.fmt.allocPrint(std.testing.allocator, "vless://u@{s}?type=xdrive", .{hp});
+        defer std.testing.allocator.free(line);
+        try std.testing.expect(xdriveSkip(line, 1).?.missing.contains(.@"地址/端口"));
+    }
+    try std.testing.expect(xdriveSkip("vless://u@host:443#remark?type=xdrive", 1) == null);
 }

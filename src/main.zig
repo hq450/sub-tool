@@ -1877,7 +1877,7 @@ fn appendReuseFieldsAlloc(allocator: std.mem.Allocator, base_json: []const u8, i
 fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode, options: Options) !?[]u8 {
     if (options.pkg_type) |pkg_type| {
         if (!std.mem.eql(u8, pkg_type, "full") and
-            (std.mem.eql(u8, node.scheme, "tuic") or std.mem.eql(u8, node.scheme, "anytls") or std.mem.eql(u8, node.scheme, "naive+https") or std.mem.eql(u8, node.scheme, "naive+quic")))
+            (std.mem.eql(u8, node.scheme, "tuic") or std.mem.eql(u8, node.scheme, "naive+https") or std.mem.eql(u8, node.scheme, "naive+quic")))
         {
             return null;
         }

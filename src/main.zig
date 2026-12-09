@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const app_version = "0.1.27";
+const app_version = "0.1.28";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -239,6 +239,7 @@ const ClashProxy = struct {
     reality_public_key: ?[]u8 = null,
     reality_short_id: ?[]u8 = null,
     fingerprint: ?[]u8 = null,
+    cert_fingerprint: ?[]u8 = null,
     alpn: ?[]u8 = null,
     skip_cert_verify: ?bool = null,
     tfo: ?bool = null,
@@ -262,6 +263,7 @@ const ClashProxy = struct {
         if (self.reality_public_key) |v| allocator.free(v);
         if (self.reality_short_id) |v| allocator.free(v);
         if (self.fingerprint) |v| allocator.free(v);
+        if (self.cert_fingerprint) |v| allocator.free(v);
         if (self.alpn) |v| allocator.free(v);
     }
 };
@@ -3173,8 +3175,18 @@ fn assignClashProxyScalar(allocator: std.mem.Allocator, proxy: *ClashProxy, sect
                 setOwnedOptionalString(allocator, &proxy.sni, value);
                 return;
             }
-            if (stringEqualsIgnoreCase(key, "client-fingerprint") or stringEqualsIgnoreCase(key, "fingerprint")) {
+            if (stringEqualsIgnoreCase(key, "client-fingerprint")) {
                 setOwnedOptionalString(allocator, &proxy.fingerprint, value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "fingerprint")) {
+                if (looksLikeCertPinFingerprint(value)) {
+                    setOwnedOptionalString(allocator, &proxy.cert_fingerprint, value);
+                } else if (proxy.fingerprint == null) {
+                    setOwnedOptionalString(allocator, &proxy.fingerprint, value);
+                } else {
+                    allocator.free(value);
+                }
                 return;
             }
             if (stringEqualsIgnoreCase(key, "alpn")) {
@@ -3291,7 +3303,11 @@ fn clashProxyToNormalizedNode(allocator: std.mem.Allocator, proxy: ClashProxy, o
         if (proxy.sni) |v| node.sni = try allocator.dupe(u8, v);
         if (proxy.fingerprint) |v| node.fingerprint = try allocator.dupe(u8, v);
         if (proxy.alpn) |v| node.alpn = try allocator.dupe(u8, v);
-        if (proxy.skip_cert_verify) |v| node.allow_insecure = v;
+        if (proxy.cert_fingerprint != null) {
+            node.allow_insecure = true;
+        } else if (proxy.skip_cert_verify) |v| {
+            node.allow_insecure = v;
+        }
         if (proxy.tfo) |v| node.tfo = v;
         if (proxy.network) |network| {
             if (!stringEqualsIgnoreCase(network, "tcp")) {
@@ -3311,11 +3327,28 @@ fn clashProxyToNormalizedNode(allocator: std.mem.Allocator, proxy: ClashProxy, o
         if (proxy.anytls_options.present()) node.anytls_options = proxy.anytls_options;
         node.password = try allocator.dupe(u8, password);
         if (proxy.sni) |v| node.sni = try allocator.dupe(u8, v);
-        if (proxy.skip_cert_verify) |v| node.allow_insecure = v;
+        if (proxy.cert_fingerprint != null) {
+            node.allow_insecure = true;
+        } else if (proxy.skip_cert_verify) |v| {
+            node.allow_insecure = v;
+        }
         return node;
     }
 
     return error.UnsupportedScheme;
+}
+
+fn looksLikeCertPinFingerprint(value: []const u8) bool {
+    var hex_count: usize = 0;
+    for (value) |ch| {
+        if (ch == ':' or ch == ' ' or ch == '\t' or ch == '-') continue;
+        if (std.ascii.isHex(ch)) {
+            hex_count += 1;
+        } else {
+            return false;
+        }
+    }
+    return hex_count >= 32;
 }
 
 fn parseLine(allocator: std.mem.Allocator, line: []const u8, options: Options) !NormalizedNode {
@@ -5067,5 +5100,55 @@ test "yamlUnquoteAlloc decodes \\U, \\u surrogate pairs, and \\x escapes in Clas
         const s = try yamlUnquoteAlloc(a, "\"\\u4E2D\\u6587 \\x41\"");
         defer a.free(s);
         try std.testing.expectEqualStrings("中文 A", s);
+    }
+}
+
+test "clash YAML cert-pin fingerprint sets allow_insecure without clobbering client-fingerprint" {
+    const a = std.testing.allocator;
+    const opts = Options{ .command = .parse_uri_lines };
+    {
+        var p = ClashProxy{};
+        defer p.deinit(a);
+        try assignClashProxyScalar(a, &p, .root, "name", "'HK01'");
+        try assignClashProxyScalar(a, &p, .root, "type", "anytls");
+        try assignClashProxyScalar(a, &p, .root, "server", "example.com");
+        try assignClashProxyScalar(a, &p, .root, "port", "443");
+        try assignClashProxyScalar(a, &p, .root, "password", "pass123");
+        try assignClashProxyScalar(a, &p, .root, "skip-cert-verify", "false");
+        try assignClashProxyScalar(a, &p, .root, "client-fingerprint", "firefox");
+        try assignClashProxyScalar(a, &p, .root, "fingerprint", "'33:28:5C:58:23:56:16:6C:64:58:39:21:F9:CF:98:17:B1:3F:3D:85:12:70:CB:E2:01:A9:42:ED:83:AF:08:87'");
+        var node = try clashProxyToNormalizedNode(a, p, opts);
+        defer node.deinit(a);
+        try std.testing.expectEqual(true, node.allow_insecure.?);
+    }
+    {
+        var p = ClashProxy{};
+        defer p.deinit(a);
+        try assignClashProxyScalar(a, &p, .root, "name", "'JP01'");
+        try assignClashProxyScalar(a, &p, .root, "type", "anytls");
+        try assignClashProxyScalar(a, &p, .root, "server", "example.com");
+        try assignClashProxyScalar(a, &p, .root, "port", "443");
+        try assignClashProxyScalar(a, &p, .root, "password", "pass123");
+        try assignClashProxyScalar(a, &p, .root, "skip-cert-verify", "false");
+        try assignClashProxyScalar(a, &p, .root, "client-fingerprint", "ios");
+        var node = try clashProxyToNormalizedNode(a, p, opts);
+        defer node.deinit(a);
+        try std.testing.expectEqual(false, node.allow_insecure.?);
+    }
+    {
+        var p = ClashProxy{};
+        defer p.deinit(a);
+        try assignClashProxyScalar(a, &p, .root, "name", "'TJ01'");
+        try assignClashProxyScalar(a, &p, .root, "type", "trojan");
+        try assignClashProxyScalar(a, &p, .root, "server", "example.com");
+        try assignClashProxyScalar(a, &p, .root, "port", "443");
+        try assignClashProxyScalar(a, &p, .root, "password", "pass123");
+        try assignClashProxyScalar(a, &p, .root, "skip-cert-verify", "false");
+        try assignClashProxyScalar(a, &p, .root, "client-fingerprint", "chrome");
+        try assignClashProxyScalar(a, &p, .root, "fingerprint", "'33:28:5C:58:23:56:16:6C:64:58:39:21:F9:CF:98:17:B1:3F:3D:85:12:70:CB:E2:01:A9:42:ED:83:AF:08:87'");
+        var node = try clashProxyToNormalizedNode(a, p, opts);
+        defer node.deinit(a);
+        try std.testing.expectEqualStrings("chrome", node.fingerprint.?);
+        try std.testing.expectEqual(true, node.allow_insecure.?);
     }
 }

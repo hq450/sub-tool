@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const app_version = "0.1.26";
+const app_version = "0.1.27";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -3005,20 +3005,79 @@ fn yamlScalarBool(value: []const u8) ?bool {
     return null;
 }
 
+fn appendUnicodeScalar(allocator: std.mem.Allocator, out: *std.ArrayList(u8), cp_u32: u32) !bool {
+    if (cp_u32 > 0x10FFFF or (cp_u32 >= 0xD800 and cp_u32 <= 0xDFFF)) return false;
+    var buf: [4]u8 = undefined;
+    const n = std.unicode.utf8Encode(@intCast(cp_u32), &buf) catch return false;
+    try out.appendSlice(allocator, buf[0..n]);
+    return true;
+}
+
 fn yamlUnquoteAlloc(allocator: std.mem.Allocator, raw_value: []const u8) ![]u8 {
     const value = std.mem.trim(u8, raw_value, " \t");
     if (value.len >= 2 and value[0] == '"' and value[value.len - 1] == '"') {
         var out = std.ArrayList(u8){};
         defer out.deinit(allocator);
+        const end = value.len - 1;
         var idx: usize = 1;
-        while (idx + 1 < value.len) : (idx += 1) {
+        while (idx < end) : (idx += 1) {
             const ch = value[idx];
-            if (ch == '\\' and idx + 2 < value.len) {
+            if (ch == '\\' and idx + 1 < end) {
                 idx += 1;
                 switch (value[idx]) {
-                    'n' => try out.append(allocator, '\n'),
-                    'r' => try out.append(allocator, '\r'),
+                    'U' => {
+                        if (idx + 8 < end) {
+                            if (std.fmt.parseInt(u32, value[idx + 1 .. idx + 9], 16)) |cp| {
+                                if (try appendUnicodeScalar(allocator, &out, cp)) {
+                                    idx += 8;
+                                    continue;
+                                }
+                            } else |_| {}
+                        }
+                        try out.append(allocator, 'U');
+                    },
+                    'u' => {
+                        if (idx + 4 < end) {
+                            if (std.fmt.parseInt(u16, value[idx + 1 .. idx + 5], 16)) |hi| {
+                                if (hi >= 0xD800 and hi <= 0xDBFF and idx + 10 < end and value[idx + 5] == '\\' and value[idx + 6] == 'u') {
+                                    if (std.fmt.parseInt(u16, value[idx + 7 .. idx + 11], 16)) |lo| {
+                                        if (lo >= 0xDC00 and lo <= 0xDFFF) {
+                                            const cp: u32 = 0x10000 + ((@as(u32, hi - 0xD800) << 10) | @as(u32, lo - 0xDC00));
+                                            if (try appendUnicodeScalar(allocator, &out, cp)) {
+                                                idx += 10;
+                                                continue;
+                                            }
+                                        }
+                                    } else |_| {}
+                                } else if (try appendUnicodeScalar(allocator, &out, hi)) {
+                                    idx += 4;
+                                    continue;
+                                }
+                            } else |_| {}
+                        }
+                        try out.append(allocator, 'u');
+                    },
+                    'x' => {
+                        if (idx + 2 < end) {
+                            if (std.fmt.parseInt(u8, value[idx + 1 .. idx + 3], 16)) |b| {
+                                if (try appendUnicodeScalar(allocator, &out, b)) {
+                                    idx += 2;
+                                    continue;
+                                }
+                            } else |_| {}
+                        }
+                        try out.append(allocator, 'x');
+                    },
+                    '0' => try out.append(allocator, 0),
+                    'a' => try out.append(allocator, 0x07),
+                    'b' => try out.append(allocator, 0x08),
                     't' => try out.append(allocator, '\t'),
+                    'n' => try out.append(allocator, '\n'),
+                    'v' => try out.append(allocator, 0x0b),
+                    'f' => try out.append(allocator, 0x0c),
+                    'r' => try out.append(allocator, '\r'),
+                    'e' => try out.append(allocator, 0x1b),
+                    ' ', '"', '/', '\\' => try out.append(allocator, value[idx]),
                     else => try out.append(allocator, value[idx]),
                 }
                 continue;
@@ -4984,5 +5043,29 @@ test "Xray fancyss records contain storage defaults and keep explicit transport 
         try std.testing.expectEqualStrings(case.tcp, obj.get("xray_headtype_tcp").?.string);
         try std.testing.expectEqualStrings("none", obj.get("xray_headtype_kcp").?.string);
         try std.testing.expectEqualStrings("none", obj.get("xray_headtype_quic").?.string);
+    }
+}
+
+test "yamlUnquoteAlloc decodes \\U, \\u surrogate pairs, and \\x escapes in Clash YAML" {
+    const a = std.testing.allocator;
+    {
+        const s = try yamlUnquoteAlloc(a, "\"\\U0001F1E8\\U0001F1E6 加拿大 01\"");
+        defer a.free(s);
+        try std.testing.expectEqualStrings("🇨🇦 加拿大 01", s);
+    }
+    {
+        const s = try yamlUnquoteAlloc(a, "\"\\U0001F1ED\\U0001F1F0 香港 01\"");
+        defer a.free(s);
+        try std.testing.expectEqualStrings("🇭🇰 香港 01", s);
+    }
+    {
+        const s = try yamlUnquoteAlloc(a, "\"\\uD83C\\uDDE8\\uD83C\\uDDE6 加拿大\"");
+        defer a.free(s);
+        try std.testing.expectEqualStrings("🇨🇦 加拿大", s);
+    }
+    {
+        const s = try yamlUnquoteAlloc(a, "\"\\u4E2D\\u6587 \\x41\"");
+        defer a.free(s);
+        try std.testing.expectEqualStrings("中文 A", s);
     }
 }

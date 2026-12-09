@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const app_version = "0.1.28";
+const app_version = "0.1.30";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -3806,13 +3806,18 @@ fn parseTuic(allocator: std.mem.Allocator, line: []const u8, options: Options) !
 }
 
 fn normalizeHy2Ports(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    const trimmed_all = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed_all.len == 0) return error.InvalidUri;
     var result: std.Io.Writer.Allocating = .init(allocator);
     defer result.deinit();
-    var ports = std.mem.splitScalar(u8, text, ',');
-    while (ports.next()) |item| {
-        var bounds = std.mem.splitScalar(u8, item, '-');
+    var ports = std.mem.splitAny(u8, trimmed_all, ",/");
+    while (ports.next()) |raw_item| {
+        const item = std.mem.trim(u8, raw_item, " \t\r\n");
+        if (item.len == 0) return error.InvalidUri;
+        var bounds = std.mem.splitAny(u8, item, "-:");
         var first: u16 = 0;
-        while (bounds.next()) |bound| {
+        while (bounds.next()) |raw_bound| {
+            const bound = std.mem.trim(u8, raw_bound, " \t\r\n");
             if (bound.len == 0 or std.mem.trim(u8, bound, "0123456789").len != 0) return error.InvalidUri;
             const port = try parsePort(bound);
             if (port == 0 or (first != 0 and (port < first or bounds.peek() != null))) return error.InvalidUri;
@@ -3823,6 +3828,43 @@ fn normalizeHy2Ports(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
         if (ports.peek() != null) try result.writer.writeByte(',');
     }
     return result.toOwnedSlice();
+}
+
+fn isValidHy2PortSpec(text: []const u8) bool {
+    const trimmed_all = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed_all.len == 0) return false;
+    var ports = std.mem.splitAny(u8, trimmed_all, ",/");
+    while (ports.next()) |raw_item| {
+        const item = std.mem.trim(u8, raw_item, " \t\r\n");
+        if (item.len == 0) return false;
+        var bounds = std.mem.splitAny(u8, item, "-:");
+        var first: u16 = 0;
+        while (bounds.next()) |raw_bound| {
+            const bound = std.mem.trim(u8, raw_bound, " \t\r\n");
+            if (bound.len == 0 or std.mem.trim(u8, bound, "0123456789").len != 0) return false;
+            const port = parsePort(bound) catch return false;
+            if (port == 0 or (first != 0 and (port < first or bounds.peek() != null))) return false;
+            first = port;
+        }
+    }
+    return true;
+}
+
+fn splitHy2HostPortText(hostport: []const u8) !struct { host: []const u8, port_text: []const u8 } {
+    if (hostport.len == 0) return error.InvalidUri;
+    if (hostport[0] != '[') {
+        if (std.mem.indexOfScalar(u8, hostport, ':')) |first_colon| {
+            if (std.mem.lastIndexOfScalar(u8, hostport, ':') != first_colon) {
+                const candidate_host = hostport[0..first_colon];
+                const candidate_ports = hostport[first_colon + 1 ..];
+                if (candidate_host.len > 0 and isValidHy2PortSpec(candidate_ports)) {
+                    return .{ .host = candidate_host, .port_text = candidate_ports };
+                }
+            }
+        }
+    }
+    const hp = try splitHostPortText(hostport);
+    return .{ .host = hp.host, .port_text = hp.port_text };
 }
 
 fn parseHy2(allocator: std.mem.Allocator, scheme: []const u8, line: []const u8, options: Options) !NormalizedNode {
@@ -3838,7 +3880,7 @@ fn parseHy2(allocator: std.mem.Allocator, scheme: []const u8, line: []const u8, 
         password = authority[0..pos];
         hostport = authority[pos + 1 ..];
     }
-    const hp = try splitHostPortText(hostport);
+    const hp = try splitHy2HostPortText(hostport);
     if (hp.host.len == 0 or password == null or password.?.len == 0) return error.InvalidUri;
     const mport = try queryValueAlloc(allocator, query_main.query, "mport");
     defer if (mport) |v| allocator.free(v);
@@ -4696,6 +4738,10 @@ test "Hysteria2 authority and mport preserve ports and hopping interval" {
         .{ .uri = "hy2://auth@host", .ports = "443", .first = 443, .interval = null },
         .{ .uri = "hy2://auth@host:446/#single", .ports = "446", .first = 446, .interval = null },
         .{ .uri = "hy2://auth@host:440-449/?hopInterval=7s", .ports = "440-449", .first = 440, .interval = 7 },
+        .{ .uri = "hy2://auth@host:58888:59388/#colon-authority", .ports = "58888-59388", .first = 58888, .interval = null },
+        .{ .uri = "hy2://auth@host:443/?mport=58888:59388", .ports = "58888-59388", .first = 58888, .interval = null },
+        .{ .uri = "hy2://auth@host:443/?mport=443/58888:59388", .ports = "443,58888-59388", .first = 443, .interval = null },
+        .{ .uri = "hy2://auth@[2001:db8::1]:58888:59388/#ipv6-colon", .ports = "58888-59388", .first = 58888, .interval = null },
         .{ .uri = "hy2://auth@[2001:db8::1]:443/?mport=557%2C560-569&hop-interval=8", .ports = "557,560-569", .first = 557, .interval = 8 },
     };
     for (cases) |case| {

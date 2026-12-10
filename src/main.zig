@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const app_version = "0.1.31";
+const app_version = "0.1.32";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -1972,6 +1972,7 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
         const group_hash = try makeGroupHashAlloc(allocator, node, options);
         defer if (group_hash) |v| allocator.free(v);
         const ai = effectiveAllowInsecure(node, options);
+        const alpn_h3 = try hasToken(allocator, node.alpn, "h3");
         const alpn_h2 = try hasToken(allocator, node.alpn, "h2");
         const alpn_http = try hasToken(allocator, node.alpn, "http/1.1");
         const network = node.network orelse "tcp";
@@ -2005,6 +2006,7 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
         try jsonFieldMaybeString(writer, &first, "v2ray_network_path", path_value);
         try jsonFieldString(writer, &first, "v2ray_network_security", security);
         try jsonFieldMaybeString(writer, &first, "v2ray_network_security_ai", if (ai) "1" else null);
+        try jsonFieldMaybeString(writer, &first, "v2ray_network_security_alpn_h3", if (alpn_h3) "1" else null);
         try jsonFieldMaybeString(writer, &first, "v2ray_network_security_alpn_h2", if (alpn_h2) "1" else null);
         try jsonFieldMaybeString(writer, &first, "v2ray_network_security_alpn_http", if (alpn_http) "1" else null);
         try jsonFieldMaybeString(writer, &first, "v2ray_network_security_sni", node.sni);
@@ -2015,6 +2017,7 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
         const group_hash = try makeGroupHashAlloc(allocator, node, options);
         defer if (group_hash) |v| allocator.free(v);
         const ai = effectiveAllowInsecure(node, options);
+        const alpn_h3 = try hasToken(allocator, node.alpn, "h3");
         const alpn_h2 = try hasToken(allocator, node.alpn, "h2");
         const alpn_http = try hasToken(allocator, node.alpn, "http/1.1");
         const network = nonEmptyOr(node.network, "tcp");
@@ -2073,6 +2076,7 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
         try jsonFieldMaybeString(writer, &first, "xray_network_path", path_value);
         try jsonFieldString(writer, &first, "xray_network_security", security);
         try jsonFieldMaybeString(writer, &first, "xray_network_security_ai", if (ai) "1" else null);
+        try jsonFieldMaybeString(writer, &first, "xray_network_security_alpn_h3", if (alpn_h3) "1" else null);
         try jsonFieldMaybeString(writer, &first, "xray_network_security_alpn_h2", if (alpn_h2) "1" else null);
         try jsonFieldMaybeString(writer, &first, "xray_network_security_alpn_http", if (alpn_http) "1" else null);
         try jsonFieldMaybeString(writer, &first, "xray_network_security_sni", node.sni);
@@ -2088,6 +2092,9 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
         const group_hash = try makeGroupHashAlloc(allocator, node, options);
         defer if (group_hash) |v| allocator.free(v);
         const ai = effectiveAllowInsecure(node, options);
+        const alpn_h3 = try hasToken(allocator, node.alpn, "h3");
+        const alpn_h2 = try hasToken(allocator, node.alpn, "h2");
+        const alpn_http = try hasToken(allocator, node.alpn, "http/1.1");
         const pcs_value = try rawUriQueryValueAlloc(allocator, node, "pcs");
         defer if (pcs_value) |v| allocator.free(v);
         const vcn_value = try rawUriQueryValueAlloc(allocator, node, "vcn");
@@ -2136,6 +2143,9 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
         try jsonFieldString(writer, &first, "server", node.server);
         try jsonFieldString(writer, &first, "type", "5");
         try jsonFieldMaybeString(writer, &first, "trojan_ai", if (ai) "1" else null);
+        try jsonFieldMaybeString(writer, &first, "trojan_alpn_h3", if (alpn_h3) "1" else null);
+        try jsonFieldMaybeString(writer, &first, "trojan_alpn_h2", if (alpn_h2) "1" else null);
+        try jsonFieldMaybeString(writer, &first, "trojan_alpn_http", if (alpn_http) "1" else null);
         try jsonFieldMaybeString(writer, &first, "trojan_pcs", pcs_value);
         try jsonFieldMaybeString(writer, &first, "trojan_sni", node.sni);
         try jsonFieldMaybeString(writer, &first, "trojan_tfo", effective_tfo);
@@ -4236,6 +4246,7 @@ fn parseTrojan(allocator: std.mem.Allocator, line: []const u8, options: Options)
     if (try queryValueAlloc(allocator, query_main.query, "host")) |v| node.host = v;
     if (try queryValueAlloc(allocator, query_main.query, "path")) |v| node.path = v;
     if (try queryValueAlloc(allocator, query_main.query, "security")) |v| node.security = v;
+    if (try queryValueAlloc(allocator, query_main.query, "alpn")) |v| node.alpn = v;
     if (try queryBoolValue(query_main.query, "allowInsecure")) |v| node.allow_insecure = v;
     if (try queryBoolValue(query_main.query, "insecure")) |v| node.allow_insecure = v;
     if (options.include_raw) node.raw_uri = try allocator.dupe(u8, line);
@@ -5849,4 +5860,68 @@ test "clash YAML parses all fancyss protocols (ssr, vmess, vless, hysteria2, tui
     try std.testing.expectEqualStrings("native", tuic.udp_relay_mode.?);
     try std.testing.expectEqual(true, tuic.zero_rtt_handshake.?);
     try std.testing.expectEqual(true, tuic.allow_insecure.?);
+}
+
+test "parse and emit ALPN h3 for VLESS XHTTP, VMess, Trojan URIs and Clash YAML" {
+    const a = std.testing.allocator;
+    const opts = Options{ .command = .parse_uri_lines, .include_raw = true };
+
+    // 1. VLESS XHTTP with alpn=h3
+    var vless_node = try parseVlessLike(a, "vless", "vless://11111111-1111-1111-1111-111111111111@xhttp.example.com:443?type=xhttp&security=tls&sni=xhttp.example.com&alpn=h3&path=%2Fxh&mode=auto#XHTTP-H3", opts);
+    defer vless_node.deinit(a);
+    const vless_json = (try buildFancyssNodeJsonAlloc(a, vless_node, opts)).?;
+    defer a.free(vless_json);
+    const vless_parsed = try std.json.parseFromSlice(std.json.Value, a, vless_json, .{});
+    defer vless_parsed.deinit();
+    try std.testing.expectEqualStrings("1", vless_parsed.value.object.get("xray_network_security_alpn_h3").?.string);
+    try std.testing.expect(vless_parsed.value.object.get("xray_network_security_alpn_h2") == null);
+
+    // 2. Trojan URI with alpn=h3,h2
+    var trojan_node = try parseTrojan(a, "trojan://secret-pw@trojan.example.com:443?sni=trojan.example.com&alpn=h3%2Ch2#Trojan-H3", opts);
+    defer trojan_node.deinit(a);
+    const trojan_json = (try buildFancyssNodeJsonAlloc(a, trojan_node, opts)).?;
+    defer a.free(trojan_json);
+    const trojan_parsed = try std.json.parseFromSlice(std.json.Value, a, trojan_json, .{});
+    defer trojan_parsed.deinit();
+    try std.testing.expectEqualStrings("1", trojan_parsed.value.object.get("trojan_alpn_h3").?.string);
+    try std.testing.expectEqualStrings("1", trojan_parsed.value.object.get("trojan_alpn_h2").?.string);
+    try std.testing.expect(trojan_parsed.value.object.get("trojan_alpn_http") == null);
+
+    // 3. VMess classic JSON with alpn=h3,http/1.1
+    const vmess_payload =
+        \\{"v":"2","ps":"VMess-H3","add":"vmess.example.com","port":"443","id":"22222222-2222-2222-2222-222222222222","aid":"0","net":"ws","tls":"tls","sni":"vmess.example.com","alpn":"h3,http/1.1"}
+    ;
+    const vmess_b64 = try base64EncodeAlloc(a, vmess_payload);
+    defer a.free(vmess_b64);
+    const vmess_uri = try std.fmt.allocPrint(a, "vmess://{s}", .{vmess_b64});
+    defer a.free(vmess_uri);
+    var vmess_node = try parseVmess(a, vmess_uri, opts);
+    defer vmess_node.deinit(a);
+    const vmess_json = (try buildFancyssNodeJsonAlloc(a, vmess_node, opts)).?;
+    defer a.free(vmess_json);
+    const vmess_parsed = try std.json.parseFromSlice(std.json.Value, a, vmess_json, .{});
+    defer vmess_parsed.deinit();
+    try std.testing.expectEqualStrings("3", vmess_parsed.value.object.get("type").?.string);
+    try std.testing.expectEqualStrings("1", vmess_parsed.value.object.get("v2ray_network_security_alpn_h3").?.string);
+    try std.testing.expectEqualStrings("1", vmess_parsed.value.object.get("v2ray_network_security_alpn_http").?.string);
+
+    // 4. Clash YAML trojan with alpn: [h3]
+    const yaml =
+        \\proxies:
+        \\  - name: Clash-Trojan-H3
+        \\    type: trojan
+        \\    server: trojan.example.com
+        \\    port: 443
+        \\    password: pw
+        \\    alpn:
+        \\      - h3
+    ;
+    var res = try parseSubscription(a, yaml, opts);
+    defer res.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), res.nodes.items.len);
+    const clash_json = (try buildFancyssNodeJsonAlloc(a, res.nodes.items[0], opts)).?;
+    defer a.free(clash_json);
+    const clash_parsed = try std.json.parseFromSlice(std.json.Value, a, clash_json, .{});
+    defer clash_parsed.deinit();
+    try std.testing.expectEqualStrings("1", clash_parsed.value.object.get("trojan_alpn_h3").?.string);
 }

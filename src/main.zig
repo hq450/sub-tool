@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const app_version = "0.1.32";
+const app_version = "0.1.33";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -231,6 +231,7 @@ const ClashProxy = struct {
     ports: ?[]u8 = null,
     hop_interval: ?[]u8 = null,
     cipher: ?[]u8 = null,
+    username: ?[]u8 = null,
     password: ?[]u8 = null,
     uuid: ?[]u8 = null,
     alter_id: ?[]u8 = null,
@@ -279,6 +280,7 @@ const ClashProxy = struct {
         if (self.ports) |v| allocator.free(v);
         if (self.hop_interval) |v| allocator.free(v);
         if (self.cipher) |v| allocator.free(v);
+        if (self.username) |v| allocator.free(v);
         if (self.password) |v| allocator.free(v);
         if (self.uuid) |v| allocator.free(v);
         if (self.alter_id) |v| allocator.free(v);
@@ -838,6 +840,7 @@ fn schemeSummaryKey(node: NormalizedNode) []const u8 {
     if (std.mem.eql(u8, node.scheme, "hy2") or std.mem.eql(u8, node.scheme, "hysteria2")) return "hysteria2";
     if (std.mem.eql(u8, node.scheme, "naive+https") or std.mem.eql(u8, node.scheme, "naive+quic")) return "naive";
     if (std.mem.eql(u8, node.scheme, "anytls")) return "anytls";
+    if (std.mem.eql(u8, node.scheme, "socks") or std.mem.eql(u8, node.scheme, "socks5")) return "socks5";
     return node.scheme;
 }
 
@@ -848,6 +851,7 @@ fn renderSummaryKey(node: CompareNode) []const u8 {
     if (std.mem.eql(u8, node.type_id, "4")) {
         if (std.mem.eql(u8, node.xray_prot, "vmess")) return "vmess";
         if (std.mem.eql(u8, node.xray_prot, "vless")) return "vless";
+        if (std.mem.eql(u8, node.xray_prot, "socks")) return "socks5";
     }
     if (std.mem.eql(u8, node.type_id, "5")) return "trojan";
     if (std.mem.eql(u8, node.type_id, "6")) return "naive";
@@ -2243,6 +2247,19 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
                 }
             }
         }
+    } else if (std.mem.eql(u8, node.scheme, "socks5") or std.mem.eql(u8, node.scheme, "socks")) {
+        const group_hash = try makeGroupHashAlloc(allocator, node, options);
+        defer if (group_hash) |v| allocator.free(v);
+        const socks_json_b64 = try buildSocks5JsonBase64Alloc(allocator, node, options);
+        defer allocator.free(socks_json_b64);
+
+        try jsonFieldMaybeString(writer, &first, "group", group_hash);
+        try jsonFieldMaybeString(writer, &first, "mode", options.mode);
+        try jsonFieldString(writer, &first, "name", node.name);
+        try jsonFieldString(writer, &first, "type", "4");
+        try jsonFieldString(writer, &first, "xray_prot", "socks");
+        try jsonFieldString(writer, &first, "xray_use_json", "1");
+        try jsonFieldString(writer, &first, "xray_json", socks_json_b64);
     } else {
         return null;
     }
@@ -2441,6 +2458,44 @@ fn hasToken(allocator: std.mem.Allocator, value: ?[]const u8, token: []const u8)
         if (std.mem.eql(u8, part, token)) return true;
     }
     return false;
+}
+
+fn buildSocks5JsonBase64Alloc(allocator: std.mem.Allocator, node: NormalizedNode, options: Options) ![]u8 {
+    var out = std.ArrayList(u8){};
+    defer out.deinit(allocator);
+    const writer = out.writer(allocator);
+
+    try writer.writeAll("{\"outbounds\":[{\"protocol\":\"socks\",\"settings\":{\"servers\":[{\"address\":");
+    try writeJsonString(writer, node.server);
+    try writer.print(",\"port\":{d}", .{node.port});
+    const has_user = node.username != null and node.username.?.len > 0;
+    const has_pass = node.password != null and node.password.?.len > 0;
+    if (has_user or has_pass) {
+        try writer.writeAll(",\"users\":[{\"user\":");
+        try writeJsonString(writer, node.username orelse "");
+        try writer.writeAll(",\"pass\":");
+        try writeJsonString(writer, node.password orelse "");
+        try writer.writeAll("}]");
+    }
+    try writer.writeAll("}]}}");
+    if (node.security) |sec| {
+        if (stringEqualsIgnoreCase(sec, "tls")) {
+            try writer.writeAll(",\"streamSettings\":{\"security\":\"tls\"");
+            const has_sni = node.sni != null and node.sni.?.len > 0;
+            const ai = effectiveAllowInsecure(node, options);
+            if (has_sni or ai) {
+                try writer.writeAll(",\"tlsSettings\":{");
+                var tfirst = true;
+                if (has_sni) try jsonFieldString(writer, &tfirst, "serverName", node.sni.?);
+                if (ai) try jsonFieldOptionalBool(writer, &tfirst, "allowInsecure", true);
+                try writer.writeAll("}");
+            }
+            try writer.writeAll("}");
+        }
+    }
+    try writer.writeAll("]}");
+
+    return try base64EncodeAlloc(allocator, out.items);
 }
 
 fn buildTuicJsonBase64Alloc(allocator: std.mem.Allocator, node: NormalizedNode, options: Options) ![]u8 {
@@ -3402,6 +3457,10 @@ fn assignClashProxyScalar(allocator: std.mem.Allocator, proxy: *ClashProxy, sect
                 setOwnedOptionalString(allocator, &proxy.cipher, value);
                 return;
             }
+            if (stringEqualsIgnoreCase(key, "username") or stringEqualsIgnoreCase(key, "user")) {
+                setOwnedOptionalString(allocator, &proxy.username, value);
+                return;
+            }
             if (stringEqualsIgnoreCase(key, "password") or stringEqualsIgnoreCase(key, "auth")) {
                 setOwnedOptionalString(allocator, &proxy.password, value);
                 return;
@@ -3869,6 +3928,29 @@ fn clashProxyToNormalizedNode(allocator: std.mem.Allocator, proxy: ClashProxy, o
         return node;
     }
 
+    if (stringEqualsIgnoreCase(proxy_type, "socks5") or stringEqualsIgnoreCase(proxy_type, "socks")) {
+        var node = try baseNode(allocator, "socks5", name, server, port, options);
+        errdefer node.deinit(allocator);
+        if (proxy.username) |v| {
+            if (v.len > 0) node.username = try allocator.dupe(u8, v);
+        }
+        if (proxy.password) |v| {
+            if (v.len > 0) node.password = try allocator.dupe(u8, v);
+        }
+        if (proxy.tls) |is_tls| {
+            if (is_tls) {
+                node.security = try allocator.dupe(u8, "tls");
+                if (proxy.sni) |v| node.sni = try allocator.dupe(u8, v);
+                if (proxy.cert_fingerprint != null) {
+                    node.allow_insecure = true;
+                } else if (proxy.skip_cert_verify) |v| {
+                    node.allow_insecure = v;
+                }
+            }
+        }
+        return node;
+    }
+
     return error.UnsupportedScheme;
 }
 
@@ -3911,6 +3993,7 @@ fn parseLine(allocator: std.mem.Allocator, line: []const u8, options: Options) !
     if (std.mem.eql(u8, scheme, "tuic")) return parseTuic(allocator, line, options);
     if (std.mem.eql(u8, scheme, "hy2") or std.mem.eql(u8, scheme, "hysteria2")) return parseHy2(allocator, scheme, line, options);
     if (std.mem.eql(u8, scheme, "anytls")) return parseAnyTls(allocator, line, options);
+    if (std.ascii.eqlIgnoreCase(scheme, "socks5") or std.ascii.eqlIgnoreCase(scheme, "socks")) return parseSocks5(allocator, scheme, line, options);
     return error.UnsupportedScheme;
 }
 
@@ -4249,6 +4332,88 @@ fn parseTrojan(allocator: std.mem.Allocator, line: []const u8, options: Options)
     if (try queryValueAlloc(allocator, query_main.query, "alpn")) |v| node.alpn = v;
     if (try queryBoolValue(query_main.query, "allowInsecure")) |v| node.allow_insecure = v;
     if (try queryBoolValue(query_main.query, "insecure")) |v| node.allow_insecure = v;
+    if (options.include_raw) node.raw_uri = try allocator.dupe(u8, line);
+    return node;
+}
+
+fn parseSocks5(allocator: std.mem.Allocator, scheme: []const u8, line: []const u8, options: Options) !NormalizedNode {
+    const body = try requireBody(line, scheme);
+    const parts = splitFragment(body);
+    const query_main = splitQuery(parts.before);
+    const authority = std.mem.trimRight(u8, query_main.before, "/");
+    if (authority.len == 0) return error.InvalidUri;
+
+    var owned_decoded_full: ?[]u8 = null;
+    defer if (owned_decoded_full) |v| allocator.free(v);
+    var owned_decoded_auth: ?[]u8 = null;
+    defer if (owned_decoded_auth) |v| allocator.free(v);
+
+    var user_raw: ?[]const u8 = null;
+    var pass_raw: ?[]const u8 = null;
+    var auth_was_b64 = false;
+    var hostport: []const u8 = authority;
+
+    if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at| {
+        const auth_part = authority[0..at];
+        hostport = authority[at + 1 ..];
+        if (auth_part.len > 0) {
+            if (std.mem.indexOfScalar(u8, auth_part, ':')) |colon| {
+                user_raw = auth_part[0..colon];
+                pass_raw = auth_part[colon + 1 ..];
+            } else if (looksLikeBase64(auth_part)) {
+                if (try maybeDecodeBase64Lossy(allocator, auth_part)) |dec| {
+                    if (std.mem.indexOfScalar(u8, dec, ':')) |colon| {
+                        owned_decoded_auth = dec;
+                        auth_was_b64 = true;
+                        user_raw = dec[0..colon];
+                        pass_raw = dec[colon + 1 ..];
+                    } else {
+                        allocator.free(dec);
+                        user_raw = auth_part;
+                    }
+                } else {
+                    user_raw = auth_part;
+                }
+            } else {
+                user_raw = auth_part;
+            }
+        }
+    } else if (looksLikeBase64(authority)) {
+        if (try maybeDecodeBase64Lossy(allocator, authority)) |dec| {
+            if (std.mem.lastIndexOfScalar(u8, dec, '@')) |at| {
+                owned_decoded_full = dec;
+                auth_was_b64 = true;
+                const auth_part = dec[0..at];
+                hostport = dec[at + 1 ..];
+                if (std.mem.indexOfScalar(u8, auth_part, ':')) |colon| {
+                    user_raw = auth_part[0..colon];
+                    pass_raw = auth_part[colon + 1 ..];
+                } else if (auth_part.len > 0) {
+                    user_raw = auth_part;
+                }
+            } else {
+                allocator.free(dec);
+            }
+        }
+    }
+
+    const hp = try splitHostPortAlloc(allocator, hostport);
+    defer hp.deinit(allocator);
+    const name = if (parts.fragment.len > 0) try urlDecodeAlloc(allocator, parts.fragment) else try allocator.dupe(u8, hp.host);
+    defer allocator.free(name);
+
+    var node = try baseNode(allocator, "socks5", name, hp.host, hp.port, options);
+    errdefer node.deinit(allocator);
+    if (user_raw) |u| {
+        if (u.len > 0) {
+            node.username = if (auth_was_b64) try allocator.dupe(u8, u) else try urlDecodeAlloc(allocator, u);
+        }
+    }
+    if (pass_raw) |p| {
+        if (p.len > 0) {
+            node.password = if (auth_was_b64) try allocator.dupe(u8, p) else try urlDecodeAlloc(allocator, p);
+        }
+    }
     if (options.include_raw) node.raw_uri = try allocator.dupe(u8, line);
     return node;
 }
@@ -4844,7 +5009,9 @@ fn isSupportedScheme(scheme: []const u8) bool {
         std.mem.eql(u8, scheme, "tuic") or
         std.mem.eql(u8, scheme, "hy2") or
         std.mem.eql(u8, scheme, "hysteria2") or
-        std.mem.eql(u8, scheme, "anytls");
+        std.mem.eql(u8, scheme, "anytls") or
+        std.ascii.eqlIgnoreCase(scheme, "socks5") or
+        std.ascii.eqlIgnoreCase(scheme, "socks");
 }
 
 fn looksLikeTextError(input: []const u8) bool {
@@ -5924,4 +6091,78 @@ test "parse and emit ALPN h3 for VLESS XHTTP, VMess, Trojan URIs and Clash YAML"
     const clash_parsed = try std.json.parseFromSlice(std.json.Value, a, clash_json, .{});
     defer clash_parsed.deinit();
     try std.testing.expectEqualStrings("1", clash_parsed.value.object.get("trojan_alpn_h3").?.string);
+}
+
+test "SOCKS5 URI and Clash YAML parsing and xray json generation" {
+    const a = std.testing.allocator;
+    const opts = Options{ .command = .parse_uri_lines };
+
+    // 1. socks5:// with URL-encoded auth
+    var n1 = try parseLine(a, "socks5://alice%40home:p%3Ass@1.2.3.4:1080#Home%20Socks", opts);
+    defer n1.deinit(a);
+    try std.testing.expectEqualStrings("socks5", n1.scheme);
+    try std.testing.expectEqualStrings("Home Socks", n1.name);
+    try std.testing.expectEqualStrings("1.2.3.4", n1.server);
+    try std.testing.expectEqual(@as(u16, 1080), n1.port);
+    try std.testing.expectEqualStrings("alice@home", n1.username.?);
+    try std.testing.expectEqualStrings("p:ss", n1.password.?);
+    const j1 = (try buildFancyssNodeJsonAlloc(a, n1, opts)).?;
+    defer a.free(j1);
+    const p1 = try std.json.parseFromSlice(std.json.Value, a, j1, .{});
+    defer p1.deinit();
+    try std.testing.expectEqualStrings("4", p1.value.object.get("type").?.string);
+    try std.testing.expectEqualStrings("socks", p1.value.object.get("xray_prot").?.string);
+    try std.testing.expectEqualStrings("1", p1.value.object.get("xray_use_json").?.string);
+    const x1_raw = (try maybeDecodeBase64Lossy(a, p1.value.object.get("xray_json").?.string)).?;
+    defer a.free(x1_raw);
+    try std.testing.expect(std.mem.indexOf(u8, x1_raw, "\"protocol\":\"socks\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, x1_raw, "\"user\":\"alice@home\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, x1_raw, "\"pass\":\"p:ss\"") != null);
+
+    // 2. socks5:// without auth must omit users array
+    var n2 = try parseLine(a, "socks5://10.0.0.2:1081#LAN", opts);
+    defer n2.deinit(a);
+    const j2 = (try buildFancyssNodeJsonAlloc(a, n2, opts)).?;
+    defer a.free(j2);
+    const p2 = try std.json.parseFromSlice(std.json.Value, a, j2, .{});
+    defer p2.deinit();
+    const x2_raw = (try maybeDecodeBase64Lossy(a, p2.value.object.get("xray_json").?.string)).?;
+    defer a.free(x2_raw);
+    try std.testing.expect(std.mem.indexOf(u8, x2_raw, "\"users\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, x2_raw, "\"port\":1081") != null);
+
+    // 3. socks:// with base64 user:pass and IPv6
+    const b64_auth = try base64EncodeAlloc(a, "u1:p2");
+    defer a.free(b64_auth);
+    const uri3 = try std.fmt.allocPrint(a, "socks://{s}@[2001:db8::1]:2080#V6", .{b64_auth});
+    defer a.free(uri3);
+    var n3 = try parseLine(a, uri3, opts);
+    defer n3.deinit(a);
+    try std.testing.expectEqualStrings("2001:db8::1", n3.server);
+    try std.testing.expectEqual(@as(u16, 2080), n3.port);
+    try std.testing.expectEqualStrings("u1", n3.username.?);
+    try std.testing.expectEqualStrings("p2", n3.password.?);
+
+    // 4. Clash YAML type: socks5
+    const yaml =
+        \\proxies:
+        \\  - name: Resi-US
+        \\    type: socks5
+        \\    server: 8.8.4.4
+        \\    port: 12345
+        \\    username: resi
+        \\    password: secret
+    ;
+    var res = try parseSubscription(a, yaml, opts);
+    defer res.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), res.nodes.items.len);
+    const j4 = (try buildFancyssNodeJsonAlloc(a, res.nodes.items[0], opts)).?;
+    defer a.free(j4);
+    const p4 = try std.json.parseFromSlice(std.json.Value, a, j4, .{});
+    defer p4.deinit();
+    const x4_raw = (try maybeDecodeBase64Lossy(a, p4.value.object.get("xray_json").?.string)).?;
+    defer a.free(x4_raw);
+    try std.testing.expect(std.mem.indexOf(u8, x4_raw, "\"address\":\"8.8.4.4\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, x4_raw, "\"port\":12345") != null);
+    try std.testing.expect(std.mem.indexOf(u8, x4_raw, "\"user\":\"resi\"") != null);
 }

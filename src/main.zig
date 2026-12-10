@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const app_version = "0.1.33";
+const app_version = "0.1.34";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -4347,10 +4347,14 @@ fn parseSocks5(allocator: std.mem.Allocator, scheme: []const u8, line: []const u
     defer if (owned_decoded_full) |v| allocator.free(v);
     var owned_decoded_auth: ?[]u8 = null;
     defer if (owned_decoded_auth) |v| allocator.free(v);
+    var owned_unquoted_auth: ?[]u8 = null;
+    defer if (owned_unquoted_auth) |v| allocator.free(v);
+    var owned_unquoted_full: ?[]u8 = null;
+    defer if (owned_unquoted_full) |v| allocator.free(v);
 
     var user_raw: ?[]const u8 = null;
     var pass_raw: ?[]const u8 = null;
-    var auth_was_b64 = false;
+    var auth_already_decoded = false;
     var hostport: []const u8 = authority;
 
     if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at| {
@@ -4360,39 +4364,50 @@ fn parseSocks5(allocator: std.mem.Allocator, scheme: []const u8, line: []const u
             if (std.mem.indexOfScalar(u8, auth_part, ':')) |colon| {
                 user_raw = auth_part[0..colon];
                 pass_raw = auth_part[colon + 1 ..];
-            } else if (looksLikeBase64(auth_part)) {
-                if (try maybeDecodeBase64Lossy(allocator, auth_part)) |dec| {
-                    if (std.mem.indexOfScalar(u8, dec, ':')) |colon| {
-                        owned_decoded_auth = dec;
-                        auth_was_b64 = true;
-                        user_raw = dec[0..colon];
-                        pass_raw = dec[colon + 1 ..];
+            } else {
+                const unquoted = try urlDecodeAlloc(allocator, auth_part);
+                owned_unquoted_auth = unquoted;
+                auth_already_decoded = true;
+                if (looksLikeBase64(unquoted)) {
+                    if (try maybeDecodeBase64Lossy(allocator, unquoted)) |dec| {
+                        if (std.mem.indexOfScalar(u8, dec, ':')) |colon| {
+                            owned_decoded_auth = dec;
+                            user_raw = dec[0..colon];
+                            pass_raw = dec[colon + 1 ..];
+                        } else {
+                            allocator.free(dec);
+                            user_raw = unquoted;
+                        }
                     } else {
-                        allocator.free(dec);
+                        user_raw = unquoted;
+                    }
+                } else if (std.mem.indexOfScalar(u8, unquoted, ':')) |colon| {
+                    user_raw = unquoted[0..colon];
+                    pass_raw = unquoted[colon + 1 ..];
+                } else {
+                    user_raw = unquoted;
+                }
+            }
+        }
+    } else {
+        const unquoted_full = try urlDecodeAlloc(allocator, authority);
+        owned_unquoted_full = unquoted_full;
+        if (looksLikeBase64(unquoted_full)) {
+            if (try maybeDecodeBase64Lossy(allocator, unquoted_full)) |dec| {
+                if (std.mem.lastIndexOfScalar(u8, dec, '@')) |at| {
+                    owned_decoded_full = dec;
+                    auth_already_decoded = true;
+                    const auth_part = dec[0..at];
+                    hostport = dec[at + 1 ..];
+                    if (std.mem.indexOfScalar(u8, auth_part, ':')) |colon| {
+                        user_raw = auth_part[0..colon];
+                        pass_raw = auth_part[colon + 1 ..];
+                    } else if (auth_part.len > 0) {
                         user_raw = auth_part;
                     }
                 } else {
-                    user_raw = auth_part;
+                    allocator.free(dec);
                 }
-            } else {
-                user_raw = auth_part;
-            }
-        }
-    } else if (looksLikeBase64(authority)) {
-        if (try maybeDecodeBase64Lossy(allocator, authority)) |dec| {
-            if (std.mem.lastIndexOfScalar(u8, dec, '@')) |at| {
-                owned_decoded_full = dec;
-                auth_was_b64 = true;
-                const auth_part = dec[0..at];
-                hostport = dec[at + 1 ..];
-                if (std.mem.indexOfScalar(u8, auth_part, ':')) |colon| {
-                    user_raw = auth_part[0..colon];
-                    pass_raw = auth_part[colon + 1 ..];
-                } else if (auth_part.len > 0) {
-                    user_raw = auth_part;
-                }
-            } else {
-                allocator.free(dec);
             }
         }
     }
@@ -4406,12 +4421,12 @@ fn parseSocks5(allocator: std.mem.Allocator, scheme: []const u8, line: []const u
     errdefer node.deinit(allocator);
     if (user_raw) |u| {
         if (u.len > 0) {
-            node.username = if (auth_was_b64) try allocator.dupe(u8, u) else try urlDecodeAlloc(allocator, u);
+            node.username = if (auth_already_decoded) try allocator.dupe(u8, u) else try urlDecodeAlloc(allocator, u);
         }
     }
     if (pass_raw) |p| {
         if (p.len > 0) {
-            node.password = if (auth_was_b64) try allocator.dupe(u8, p) else try urlDecodeAlloc(allocator, p);
+            node.password = if (auth_already_decoded) try allocator.dupe(u8, p) else try urlDecodeAlloc(allocator, p);
         }
     }
     if (options.include_raw) node.raw_uri = try allocator.dupe(u8, line);
@@ -6142,6 +6157,31 @@ test "SOCKS5 URI and Clash YAML parsing and xray json generation" {
     try std.testing.expectEqual(@as(u16, 2080), n3.port);
     try std.testing.expectEqualStrings("u1", n3.username.?);
     try std.testing.expectEqualStrings("p2", n3.password.?);
+
+    // 3b. socks:// with percent-encoded Base64 padding (%3D) like NodeMatch/v2rayN
+    // base64("testuser:testpass1") == "dGVzdHVzZXI6dGVzdHBhc3Mx" -> test "a:b" == "YTpi" -> "ab:cd" == "YWI6Y2Q="
+    var n3b = try parseLine(a, "socks://YWI6Y2Q%3D@k.example.net:35266#NODE%2BUS-1", opts);
+    defer n3b.deinit(a);
+    try std.testing.expectEqualStrings("NODE+US-1", n3b.name);
+    try std.testing.expectEqualStrings("k.example.net", n3b.server);
+    try std.testing.expectEqual(@as(u16, 35266), n3b.port);
+    try std.testing.expectEqualStrings("ab", n3b.username.?);
+    try std.testing.expectEqualStrings("cd", n3b.password.?);
+
+    // 3c. socks:// with percent-encoded full Base64 authority (user:pass@host:port)
+    // base64("ab:cd@1.2.3.4:1080") == "YWI6Y2RAMi4yLjIuMjoxMDgw" (24 chars); use "ab:cd@1.2.3.4:88" -> "YWI6Y2RAMi4yLjIuMjo4OA==" -> use exact base64EncodeAlloc
+    const full_b64_raw = try base64EncodeAlloc(a, "ab:cd@1.2.3.4:88");
+    defer a.free(full_b64_raw);
+    const full_b64_pct = try std.mem.replaceOwned(u8, a, full_b64_raw, "=", "%3D");
+    defer a.free(full_b64_pct);
+    const uri3c = try std.fmt.allocPrint(a, "socks://{s}#FullB64", .{full_b64_pct});
+    defer a.free(uri3c);
+    var n3c = try parseLine(a, uri3c, opts);
+    defer n3c.deinit(a);
+    try std.testing.expectEqualStrings("1.2.3.4", n3c.server);
+    try std.testing.expectEqual(@as(u16, 88), n3c.port);
+    try std.testing.expectEqualStrings("ab", n3c.username.?);
+    try std.testing.expectEqualStrings("cd", n3c.password.?);
 
     // 4. Clash YAML type: socks5
     const yaml =

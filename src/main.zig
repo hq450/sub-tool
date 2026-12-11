@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const app_version = "0.1.34";
+const app_version = "0.1.35";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -2734,6 +2734,307 @@ const ClashSectionFrame = struct {
     indent: usize,
 };
 
+const ClashHostEntry = struct {
+    key: []u8,
+    value: []u8,
+
+    fn deinit(self: *ClashHostEntry, allocator: std.mem.Allocator) void {
+        allocator.free(self.key);
+        allocator.free(self.value);
+    }
+};
+
+fn isClashHostIpLiteral(host: []const u8) bool {
+    if (host.len == 0) return false;
+    if (std.mem.indexOfScalar(u8, host, ':') != null) return true;
+    var dots: usize = 0;
+    var part_len: usize = 0;
+    var part_val: u16 = 0;
+    for (host) |ch| {
+        if (ch == '.') {
+            if (part_len == 0 or part_val > 255) return false;
+            dots += 1;
+            part_len = 0;
+            part_val = 0;
+        } else if (ch >= '0' and ch <= '9') {
+            part_len += 1;
+            if (part_len > 3) return false;
+            part_val = part_val * 10 + (ch - '0');
+        } else {
+            return false;
+        }
+    }
+    return dots == 3 and part_len > 0 and part_val <= 255;
+}
+
+fn isValidClashHostKey(key: []const u8) bool {
+    if (key.len == 0) return false;
+    if (key[0] == '.' or key[key.len - 1] == '.' or key[0] == '-' or key[key.len - 1] == '-') return false;
+    if (std.mem.indexOfScalar(u8, key, '.') == null) return false;
+    for (key) |ch| {
+        const ok = (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') or ch == '.' or ch == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+fn isValidClashHostTarget(raw: []const u8) bool {
+    const target = std.mem.trim(u8, raw, " \t[]");
+    if (target.len == 0) return false;
+    if (std.mem.eql(u8, target, "0.0.0.0") or
+        std.mem.eql(u8, target, "127.0.0.1") or
+        std.mem.eql(u8, target, "::") or
+        std.mem.eql(u8, target, "::1") or
+        stringEqualsIgnoreCase(target, "localhost"))
+    {
+        return false;
+    }
+    if (std.mem.indexOfAny(u8, target, " \t\r\n/*?+{}@") != null) return false;
+    if (isClashHostIpLiteral(target)) {
+        // Basic sanity check for IPv4 or IPv6 literal
+        for (target) |ch| {
+            const ok = (ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f') or (ch >= 'A' and ch <= 'F') or ch == '.' or ch == ':';
+            if (!ok) return false;
+        }
+        return true;
+    }
+    return isValidClashHostKey(target);
+}
+
+fn extractFirstValidClashHostFromInlineListAlloc(allocator: std.mem.Allocator, raw_list: []const u8) !?[]u8 {
+    const inner = std.mem.trim(u8, raw_list[1 .. raw_list.len - 1], " \t");
+    if (inner.len == 0) return null;
+    var first_any: ?[]u8 = null;
+    errdefer if (first_any) |v| allocator.free(v);
+
+    var parts = std.mem.splitScalar(u8, inner, ',');
+    while (parts.next()) |part| {
+        const trimmed = std.mem.trim(u8, part, " \t");
+        if (trimmed.len == 0) continue;
+        const unquoted = try yamlUnquoteAlloc(allocator, trimmed);
+        const clean = std.mem.trim(u8, unquoted, " \t[]");
+        if (!isValidClashHostTarget(clean)) {
+            allocator.free(unquoted);
+            continue;
+        }
+        const owned = try allocator.dupe(u8, clean);
+        allocator.free(unquoted);
+        // Prefer IPv4 / domain over IPv6 when multiple targets are listed.
+        if (std.mem.indexOfScalar(u8, owned, ':') == null) {
+            if (first_any) |v| allocator.free(v);
+            return owned;
+        }
+        if (first_any == null) {
+            first_any = owned;
+        } else {
+            allocator.free(owned);
+        }
+    }
+    return first_any;
+}
+
+fn clashYamlUseHostsEnabled(lines: []const []const u8) bool {
+    var in_dns = false;
+    var dns_indent: usize = 0;
+    for (lines) |raw_line| {
+        const trimmed = std.mem.trim(u8, trimYamlComment(raw_line), " \t");
+        if (trimmed.len == 0 or trimmed[0] == '#') continue;
+        const indent = countLeadingSpaces(raw_line);
+        if (!in_dns) {
+            if (indent == 0 and std.mem.eql(u8, trimmed, "dns:")) {
+                in_dns = true;
+                dns_indent = indent;
+            }
+            continue;
+        }
+        if (indent <= dns_indent) break;
+        if (splitYamlKeyValue(trimmed)) |kv| {
+            const k = std.mem.trim(u8, kv.key, " \t'\"");
+            if (stringEqualsIgnoreCase(k, "use-hosts")) {
+                const v = std.mem.trim(u8, kv.value, " \t'\"");
+                if (yamlScalarBool(v)) |b| return b;
+            }
+        }
+    }
+    return true;
+}
+
+fn parseClashYamlHosts(allocator: std.mem.Allocator, lines: []const []const u8, entries: *std.ArrayList(ClashHostEntry)) !void {
+    if (!clashYamlUseHostsEnabled(lines)) return;
+
+    var in_hosts = false;
+    var hosts_indent: usize = 0;
+    var idx: usize = 0;
+    while (idx < lines.len) {
+        const raw_line = lines[idx];
+        const trimmed = std.mem.trim(u8, trimYamlComment(raw_line), " \t");
+        if (trimmed.len == 0 or trimmed[0] == '#') {
+            idx += 1;
+            continue;
+        }
+        const indent = countLeadingSpaces(raw_line);
+        if (!in_hosts) {
+            if (indent == 0 and std.mem.eql(u8, trimmed, "hosts:")) {
+                in_hosts = true;
+                hosts_indent = indent;
+            }
+            idx += 1;
+            continue;
+        }
+        if (indent <= hosts_indent) break;
+
+        if (splitYamlKeyValue(trimmed)) |kv| {
+            const raw_key = try yamlUnquoteAlloc(allocator, std.mem.trim(u8, kv.key, " \t"));
+            defer allocator.free(raw_key);
+            const clean_key = std.mem.trim(u8, raw_key, " \t");
+            const val_trimmed = std.mem.trim(u8, kv.value, " \t");
+
+            var resolved_val: ?[]u8 = null;
+            errdefer if (resolved_val) |v| allocator.free(v);
+
+            if (val_trimmed.len == 0) {
+                // Block list under key:
+                //   example.com:
+                //     - 1.2.3.4
+                var j = idx + 1;
+                var first_any: ?[]u8 = null;
+                errdefer if (first_any) |v| allocator.free(v);
+                while (j < lines.len) : (j += 1) {
+                    const sub_raw = lines[j];
+                    const sub_trimmed = std.mem.trim(u8, trimYamlComment(sub_raw), " \t");
+                    if (sub_trimmed.len == 0 or sub_trimmed[0] == '#') continue;
+                    const sub_indent = countLeadingSpaces(sub_raw);
+                    if (sub_indent <= indent and !std.mem.startsWith(u8, sub_trimmed, "- ")) break;
+                    if (!std.mem.startsWith(u8, sub_trimmed, "- ")) break;
+                    const item_raw = try yamlUnquoteAlloc(allocator, std.mem.trim(u8, sub_trimmed[2..], " \t"));
+                    const item_clean = std.mem.trim(u8, item_raw, " \t[]");
+                    if (isValidClashHostTarget(item_clean)) {
+                        const owned = try allocator.dupe(u8, item_clean);
+                        if (std.mem.indexOfScalar(u8, owned, ':') == null) {
+                            if (first_any) |v| allocator.free(v);
+                            first_any = owned;
+                            allocator.free(item_raw);
+                            // Advance past remaining items in this list
+                            j += 1;
+                            while (j < lines.len) : (j += 1) {
+                                const rem_raw = lines[j];
+                                const rem_trimmed = std.mem.trim(u8, trimYamlComment(rem_raw), " \t");
+                                if (rem_trimmed.len == 0 or rem_trimmed[0] == '#') continue;
+                                const rem_indent = countLeadingSpaces(rem_raw);
+                                if (rem_indent <= indent and !std.mem.startsWith(u8, rem_trimmed, "- ")) break;
+                                if (!std.mem.startsWith(u8, rem_trimmed, "- ")) break;
+                            }
+                            break;
+                        } else if (first_any == null) {
+                            first_any = owned;
+                        } else {
+                            allocator.free(owned);
+                        }
+                    }
+                    allocator.free(item_raw);
+                }
+                resolved_val = first_any;
+                idx = j;
+            } else if (val_trimmed.len >= 2 and val_trimmed[0] == '[' and val_trimmed[val_trimmed.len - 1] == ']') {
+                resolved_val = try extractFirstValidClashHostFromInlineListAlloc(allocator, val_trimmed);
+                idx += 1;
+            } else {
+                const unq = try yamlUnquoteAlloc(allocator, val_trimmed);
+                const clean_v = std.mem.trim(u8, unq, " \t[]");
+                if (isValidClashHostTarget(clean_v)) {
+                    resolved_val = try allocator.dupe(u8, clean_v);
+                }
+                allocator.free(unq);
+                idx += 1;
+            }
+
+            if (resolved_val) |rv| {
+                if (isValidClashHostKey(clean_key)) {
+                    const lower_key = try asciiLowerAlloc(allocator, clean_key);
+                    var replaced = false;
+                    for (entries.items) |*existing| {
+                        if (std.mem.eql(u8, existing.key, lower_key)) {
+                            allocator.free(existing.value);
+                            existing.value = rv;
+                            allocator.free(lower_key);
+                            replaced = true;
+                            break;
+                        }
+                    }
+                    if (!replaced) {
+                        try entries.append(allocator, .{ .key = lower_key, .value = rv });
+                    }
+                } else {
+                    allocator.free(rv);
+                }
+            }
+            continue;
+        }
+        idx += 1;
+    }
+}
+
+fn lookupClashHostTarget(entries: []const ClashHostEntry, host: []const u8) ?[]const u8 {
+    var current = host;
+    var hops: usize = 0;
+    var matched = false;
+    while (hops < 4) : (hops += 1) {
+        var next_target: ?[]const u8 = null;
+        for (entries) |entry| {
+            if (stringEqualsIgnoreCase(entry.key, current)) {
+                next_target = entry.value;
+                break;
+            }
+        }
+        if (next_target) |t| {
+            if (stringEqualsIgnoreCase(t, current)) break;
+            current = t;
+            matched = true;
+        } else {
+            break;
+        }
+    }
+    return if (matched) current else null;
+}
+
+fn applyClashHostOverrideToProxy(allocator: std.mem.Allocator, proxy: *ClashProxy, hosts: []const ClashHostEntry) !void {
+    if (hosts.len == 0) return;
+    const orig_server = proxy.server orelse return;
+    if (orig_server.len == 0) return;
+    const target = lookupClashHostTarget(hosts, orig_server) orelse return;
+    if (stringEqualsIgnoreCase(target, orig_server)) return;
+
+    // Preserve original domain as TLS SNI when SNI wasn't explicitly set.
+    if (!isClashHostIpLiteral(orig_server)) {
+        const has_sni = if (proxy.sni) |v| v.len > 0 else false;
+        const disable_sni = proxy.disable_sni orelse false;
+        if (!has_sni and !disable_sni) {
+            if (proxy.proxy_type) |ptype| {
+                const needs_tls_sni =
+                    stringEqualsIgnoreCase(ptype, "trojan") or
+                    stringEqualsIgnoreCase(ptype, "hysteria2") or
+                    stringEqualsIgnoreCase(ptype, "hy2") or
+                    stringEqualsIgnoreCase(ptype, "tuic") or
+                    stringEqualsIgnoreCase(ptype, "anytls") or
+                    ((stringEqualsIgnoreCase(ptype, "vmess") or
+                        stringEqualsIgnoreCase(ptype, "vless") or
+                        stringEqualsIgnoreCase(ptype, "socks5") or
+                        stringEqualsIgnoreCase(ptype, "socks")) and
+                        (proxy.tls orelse false) and
+                        proxy.reality_public_key == null);
+                if (needs_tls_sni) {
+                    if (proxy.sni) |old_sni| allocator.free(old_sni);
+                    proxy.sni = try allocator.dupe(u8, orig_server);
+                }
+            }
+        }
+    }
+
+    const new_server = try allocator.dupe(u8, target);
+    allocator.free(orig_server);
+    proxy.server = new_server;
+}
+
 fn parseClashYamlIntoResult(allocator: std.mem.Allocator, content: []const u8, options: Options, result: *ParseResult) !void {
     var lines = std.ArrayList([]const u8){};
     defer lines.deinit(allocator);
@@ -2742,6 +3043,13 @@ fn parseClashYamlIntoResult(allocator: std.mem.Allocator, content: []const u8, o
     while (split.next()) |line| {
         try lines.append(allocator, std.mem.trimRight(u8, line, "\r"));
     }
+
+    var hosts = std.ArrayList(ClashHostEntry){};
+    defer {
+        for (hosts.items) |*entry| entry.deinit(allocator);
+        hosts.deinit(allocator);
+    }
+    try parseClashYamlHosts(allocator, lines.items, &hosts);
 
     var in_proxies = false;
     var proxies_indent: usize = 0;
@@ -2783,6 +3091,8 @@ fn parseClashYamlIntoResult(allocator: std.mem.Allocator, content: []const u8, o
         defer proxy.deinit(allocator);
         const next_idx = try parseClashProxyBlock(allocator, lines.items, idx, proxies_indent, &proxy);
         idx = next_idx;
+
+        try applyClashHostOverrideToProxy(allocator, &proxy, hosts.items);
 
         const node = clashProxyToNormalizedNode(allocator, proxy, options) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -6205,4 +6515,64 @@ test "SOCKS5 URI and Clash YAML parsing and xray json generation" {
     try std.testing.expect(std.mem.indexOf(u8, x4_raw, "\"address\":\"8.8.4.4\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, x4_raw, "\"port\":12345") != null);
     try std.testing.expect(std.mem.indexOf(u8, x4_raw, "\"user\":\"resi\"") != null);
+}
+
+test "parse clash yaml applies top-level hosts overrides and preserves TLS SNI" {
+    const a = std.testing.allocator;
+    const opts = Options{ .command = .parse_uri_lines };
+
+    // 1. FlowerCloud-style hosts placed AFTER proxies, plus TLS SNI preservation, inline/block lists, and loopback guard
+    const yaml =
+        \\dns:
+        \\  enable: true
+        \\  use-hosts: true
+        \\proxies:
+        \\  - {name: HK-IEPL, type: ss, server: fd025gz0-c617.aws-agent.org, port: 12002, cipher: aes-128-gcm, password: secret, plugin: obfs, plugin-opts: {mode: http, host: 0613255e18.m.ctrip.com}}
+        \\  - {name: TJ-NoSNI, type: trojan, server: tj.alias.example.com, port: 443, password: pass}
+        \\  - {name: TJ-WithSNI, type: trojan, server: tj.alias.example.com, port: 443, password: pass, sni: explicit.sni.example.com}
+        \\  - {name: VLESS-List, type: vless, server: list.alias.example.com, port: 443, uuid: 11111111-2222-3333-4444-555555555555, tls: true}
+        \\  - {name: Blocked-Host, type: ss, server: ads.example.com, port: 8388, cipher: aes-128-gcm, password: p}
+        \\hosts:
+        \\  fd025gz0-c617.aws-agent.org: b36d5gz0-2ac1.apt-agent.org
+        \\  tj.alias.example.com: [2001:db8::1, 119.147.195.215]
+        \\  list.alias.example.com:
+        \\    - real.edge.example.net
+        \\  ads.example.com: 0.0.0.0
+    ;
+    var res = try parseSubscription(a, yaml, opts);
+    defer res.deinit(a);
+    try std.testing.expectEqual(@as(usize, 5), res.nodes.items.len);
+
+    // SS node rewritten to apt-agent.org, obfs host preserved
+    try std.testing.expectEqualStrings("b36d5gz0-2ac1.apt-agent.org", res.nodes.items[0].server);
+    try std.testing.expectEqualStrings("0613255e18.m.ctrip.com", res.nodes.items[0].obfs_host.?);
+
+    // Trojan without SNI: server rewritten to IPv4 (preferred over IPv6), original domain preserved in sni
+    try std.testing.expectEqualStrings("119.147.195.215", res.nodes.items[1].server);
+    try std.testing.expectEqualStrings("tj.alias.example.com", res.nodes.items[1].sni.?);
+
+    // Trojan with explicit SNI: explicit SNI kept intact
+    try std.testing.expectEqualStrings("119.147.195.215", res.nodes.items[2].server);
+    try std.testing.expectEqualStrings("explicit.sni.example.com", res.nodes.items[2].sni.?);
+
+    // VLESS+TLS with block list target: server rewritten and SNI preserved
+    try std.testing.expectEqualStrings("real.edge.example.net", res.nodes.items[3].server);
+    try std.testing.expectEqualStrings("list.alias.example.com", res.nodes.items[3].sni.?);
+
+    // 0.0.0.0 blackhole host ignored
+    try std.testing.expectEqualStrings("ads.example.com", res.nodes.items[4].server);
+
+    // 2. dns.use-hosts: false disables hosts mapping
+    const yaml_disabled =
+        \\dns:
+        \\  use-hosts: false
+        \\proxies:
+        \\  - {name: HK-IEPL, type: ss, server: fd025gz0-c617.aws-agent.org, port: 12002, cipher: aes-128-gcm, password: secret}
+        \\hosts:
+        \\  fd025gz0-c617.aws-agent.org: b36d5gz0-2ac1.apt-agent.org
+    ;
+    var res2 = try parseSubscription(a, yaml_disabled, opts);
+    defer res2.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), res2.nodes.items.len);
+    try std.testing.expectEqualStrings("fd025gz0-c617.aws-agent.org", res2.nodes.items[0].server);
 }

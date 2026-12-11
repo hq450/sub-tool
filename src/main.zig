@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const app_version = "0.1.35";
+const app_version = "0.1.36";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -3995,7 +3995,7 @@ fn stripSsrCompatibleSuffix(text: []const u8) []const u8 {
 
 fn applyClashTransportFields(allocator: std.mem.Allocator, proxy: ClashProxy, node: *NormalizedNode) !void {
     const raw_net = proxy.network orelse "tcp";
-    if (stringEqualsIgnoreCase(raw_net, "tcp")) {
+    if (stringEqualsIgnoreCase(raw_net, "tcp") or stringEqualsIgnoreCase(raw_net, "raw")) {
         node.network = try allocator.dupe(u8, "tcp");
         if (proxy.http_path != null or proxy.http_host != null) {
             node.protocol = try allocator.dupe(u8, "http");
@@ -4163,7 +4163,7 @@ fn clashProxyToNormalizedNode(allocator: std.mem.Allocator, proxy: ClashProxy, o
         const password = proxy.password orelse return error.InvalidUri;
         if (proxy.ss_opts_enabled != null and proxy.ss_opts_enabled.?) return error.UnsupportedScheme;
         if (proxy.network) |network| {
-            if (!stringEqualsIgnoreCase(network, "tcp") and !stringEqualsIgnoreCase(network, "ws")) {
+            if (!stringEqualsIgnoreCase(network, "tcp") and !stringEqualsIgnoreCase(network, "raw") and !stringEqualsIgnoreCase(network, "ws")) {
                 return error.UnsupportedScheme;
             }
         }
@@ -4180,7 +4180,7 @@ fn clashProxyToNormalizedNode(allocator: std.mem.Allocator, proxy: ClashProxy, o
         }
         if (proxy.tfo) |v| node.tfo = v;
         if (proxy.network) |network| {
-            if (!stringEqualsIgnoreCase(network, "tcp")) {
+            if (!stringEqualsIgnoreCase(network, "tcp") and !stringEqualsIgnoreCase(network, "raw")) {
                 node.network = try allocator.dupe(u8, network);
             }
         }
@@ -4468,7 +4468,20 @@ fn parseVmess(allocator: std.mem.Allocator, line: []const u8, options: Options) 
     if (try jsonObjectTextAlloc(allocator, obj, "id")) |v| node.uuid = v;
     if (try jsonObjectTextAlloc(allocator, obj, "aid")) |v| node.protocol_param = v;
     if (try jsonObjectTextAlloc(allocator, obj, "scy")) |v| node.method = v;
-    if (try jsonObjectTextAlloc(allocator, obj, "net")) |v| node.network = v;
+    if (try jsonObjectTextAlloc(allocator, obj, "net")) |v| {
+        defer allocator.free(v);
+        const normalized_net = if (std.ascii.eqlIgnoreCase(v, "raw"))
+            "tcp"
+        else if (std.ascii.eqlIgnoreCase(v, "splithttp"))
+            "xhttp"
+        else if (std.ascii.eqlIgnoreCase(v, "mkcp"))
+            "kcp"
+        else if (std.ascii.eqlIgnoreCase(v, "websocket"))
+            "ws"
+        else
+            v;
+        node.network = try asciiLowerAlloc(allocator, normalized_net);
+    }
     if (try jsonObjectTextAlloc(allocator, obj, "tls")) |v| {
         if (v.len > 0) node.security = v else allocator.free(v);
     }
@@ -6575,4 +6588,36 @@ test "parse clash yaml applies top-level hosts overrides and preserves TLS SNI" 
     defer res2.deinit(a);
     try std.testing.expectEqual(@as(usize, 1), res2.nodes.items.len);
     try std.testing.expectEqualStrings("fd025gz0-c617.aws-agent.org", res2.nodes.items[0].server);
+}
+
+test "normalize raw transport in vmess json and clash yaml" {
+    const a = std.testing.allocator;
+    const opts = Options{ .command = .parse_uri_lines };
+
+    // 1. VMess JSON with net: "raw" -> normalized to "tcp"
+    const vmess_raw_json =
+        \\{"v":"2","ps":"VMess-Raw","add":"raw.example.com","port":"443","id":"22222222-2222-2222-2222-222222222222","aid":"0","net":"raw","type":"http","host":"fake.example.com","path":"/p","tls":"tls"}
+    ;
+    const vmess_b64 = try base64EncodeAlloc(a, vmess_raw_json);
+    defer a.free(vmess_b64);
+    const vmess_uri = try std.fmt.allocPrint(a, "vmess://{s}", .{vmess_b64});
+    defer a.free(vmess_uri);
+    var n_vmess = try parseLine(a, vmess_uri, opts);
+    defer n_vmess.deinit(a);
+    try std.testing.expectEqualStrings("tcp", n_vmess.network.?);
+    try std.testing.expectEqualStrings("http", n_vmess.protocol.?);
+
+    // 2. Clash YAML with network: raw across vless, vmess, trojan
+    const yaml =
+        \\proxies:
+        \\  - {name: VLESS-Raw, type: vless, server: v.example.com, port: 443, uuid: 11111111-2222-3333-4444-555555555555, network: raw, tls: true}
+        \\  - {name: VMess-Raw, type: vmess, server: m.example.com, port: 443, uuid: 11111111-2222-3333-4444-555555555555, alterId: 0, cipher: auto, network: raw, tls: true}
+        \\  - {name: Trojan-Raw, type: trojan, server: t.example.com, port: 443, password: secret, network: raw}
+    ;
+    var res = try parseSubscription(a, yaml, opts);
+    defer res.deinit(a);
+    try std.testing.expectEqual(@as(usize, 3), res.nodes.items.len);
+    try std.testing.expectEqualStrings("tcp", res.nodes.items[0].network.?);
+    try std.testing.expectEqualStrings("tcp", res.nodes.items[1].network.?);
+    try std.testing.expect(res.nodes.items[2].network == null);
 }

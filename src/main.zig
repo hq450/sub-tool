@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const app_version = "0.1.36";
+const app_version = "0.1.37";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -2353,7 +2353,10 @@ fn isAsciiDigits(value: []const u8) bool {
 }
 
 fn effectiveAllowInsecure(node: NormalizedNode, options: Options) bool {
-    return options.sub_ai_force or (node.allow_insecure orelse false);
+    if (std.mem.eql(u8, node.scheme, "anytls") or std.mem.eql(u8, node.scheme, "tuic")) {
+        return options.sub_ai_force or (node.allow_insecure orelse false);
+    }
+    return node.allow_insecure orelse false;
 }
 
 fn isVmessPlainUri(node: NormalizedNode) bool {

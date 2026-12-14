@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const app_version = "0.1.37";
+const app_version = "0.1.38";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -4327,7 +4327,13 @@ fn parseSs(allocator: std.mem.Allocator, line: []const u8, options: Options) !No
         plugin_value = try queryValueAlloc(allocator, query_split.query, "plugin");
     }
 
-    const decoded_candidate = extractSsUserinfoCandidate(body);
+    const decoded_candidate_raw = extractSsUserinfoCandidate(body);
+    const decoded_candidate_pct = if (std.mem.indexOfScalar(u8, decoded_candidate_raw, '%') != null)
+        try percentDecodeLenientAlloc(allocator, decoded_candidate_raw)
+    else
+        null;
+    defer if (decoded_candidate_pct) |buf| allocator.free(buf);
+    const decoded_candidate = decoded_candidate_pct orelse decoded_candidate_raw;
     const main_decoded = try maybeDecodeBase64Lossy(allocator, decoded_candidate);
     defer if (main_decoded) |buf| allocator.free(buf);
 
@@ -4360,7 +4366,7 @@ fn parseSs(allocator: std.mem.Allocator, line: []const u8, options: Options) !No
         }
     } else {
         const at = std.mem.lastIndexOfScalar(u8, body, '@') orelse return error.InvalidUri;
-        const userinfo = body[0..at];
+        const userinfo = decoded_candidate;
         const mp = std.mem.indexOfScalar(u8, userinfo, ':') orelse return error.InvalidUri;
         method = userinfo[0..mp];
         password = userinfo[mp + 1 ..];
@@ -4642,7 +4648,7 @@ fn parseTrojan(allocator: std.mem.Allocator, line: []const u8, options: Options)
 
     var node = try baseNode(allocator, "trojan", name, hp.host, hp.port, options);
     errdefer node.deinit(allocator);
-    node.password = try allocator.dupe(u8, password);
+    node.password = try percentDecodeLenientAlloc(allocator, password);
     if (try queryValueAlloc(allocator, query_main.query, "sni")) |v| node.sni = v;
     if (try queryValueAlloc(allocator, query_main.query, "peer")) |v| {
         if (node.sni == null) {
@@ -5521,6 +5527,27 @@ fn urlDecodeAlloc(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
             try out.append(allocator, (hi << 4) | lo);
             i += 3;
             continue;
+        }
+        try out.append(allocator, input[i]);
+        i += 1;
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+fn percentDecodeLenientAlloc(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+    var out = std.ArrayList(u8){};
+    defer out.deinit(allocator);
+
+    var i: usize = 0;
+    while (i < input.len) {
+        if (input[i] == '%' and i + 2 < input.len) {
+            if (hexNibble(input[i + 1])) |hi| {
+                if (hexNibble(input[i + 2])) |lo| {
+                    try out.append(allocator, (hi << 4) | lo);
+                    i += 3;
+                    continue;
+                } else |_| {}
+            } else |_| {}
         }
         try out.append(allocator, input[i]);
         i += 1;
@@ -6623,4 +6650,51 @@ test "normalize raw transport in vmess json and clash yaml" {
     try std.testing.expectEqualStrings("tcp", res.nodes.items[0].network.?);
     try std.testing.expectEqualStrings("tcp", res.nodes.items[1].network.?);
     try std.testing.expect(res.nodes.items[2].network == null);
+}
+
+test "percent-decode SIP022 SS2022 and Trojan URI passwords" {
+    const a = std.testing.allocator;
+    const opts = Options{ .command = .parse_uri_lines };
+
+    // 1. Plaintext SIP022 SS2022 with %2B, %2F, %3D, %3A in password
+    var n1 = try parseLine(a, "ss://2022-blake3-aes-128-gcm:abc%2Bdef%2Fghi%3D%3D%3Ajkl%3D%3D@1.2.3.4:443#SS2022-1", opts);
+    defer n1.deinit(a);
+    try std.testing.expectEqualStrings("2022-blake3-aes-128-gcm", n1.method.?);
+    try std.testing.expectEqualStrings("abc+def/ghi==:jkl==", n1.password.?);
+
+    // 2. Plaintext SIP022 SS2022 where separator ':' is also %3A
+    var n2 = try parseLine(a, "ss://2022-blake3-aes-256-gcm%3AkeyA%3D%3D%3AkeyB%3D%3D@1.2.3.4:443#SS2022-2", opts);
+    defer n2.deinit(a);
+    try std.testing.expectEqualStrings("2022-blake3-aes-256-gcm", n2.method.?);
+    try std.testing.expectEqualStrings("keyA==:keyB==", n2.password.?);
+
+    // 3. Base64 userinfo with %3D padding
+    const b64_ss2022 = try base64EncodeAlloc(a, "2022-blake3-aes-128-gcm:foo+bar/baz==:qux==");
+    defer a.free(b64_ss2022);
+    const trimmed_b64 = std.mem.trimRight(u8, b64_ss2022, "=");
+    const pad_count = b64_ss2022.len - trimmed_b64.len;
+    var pct_uri = std.ArrayList(u8){};
+    defer pct_uri.deinit(a);
+    try pct_uri.appendSlice(a, "ss://");
+    try pct_uri.appendSlice(a, trimmed_b64);
+    for (0..pad_count) |_| try pct_uri.appendSlice(a, "%3D");
+    try pct_uri.appendSlice(a, "@1.2.3.4:443#SS2022-B64");
+    var n3 = try parseLine(a, pct_uri.items, opts);
+    defer n3.deinit(a);
+    try std.testing.expectEqualStrings("2022-blake3-aes-128-gcm", n3.method.?);
+    try std.testing.expectEqualStrings("foo+bar/baz==:qux==", n3.password.?);
+
+    // 4. Base64 userinfo whose decoded password legitimately contains literal %3D must NOT double-decode
+    const b64_lit = try base64EncodeAlloc(a, "aes-256-gcm:raw%3Dpass");
+    defer a.free(b64_lit);
+    const lit_uri = try std.fmt.allocPrint(a, "ss://{s}@1.2.3.4:443#LitPct", .{b64_lit});
+    defer a.free(lit_uri);
+    var n4 = try parseLine(a, lit_uri, opts);
+    defer n4.deinit(a);
+    try std.testing.expectEqualStrings("raw%3Dpass", n4.password.?);
+
+    // 5. Trojan URI with percent-encoded special chars + stray literal '%'
+    var n5 = try parseLine(a, "trojan://p%3Aa%2Fb%3Dc%40d%zz@t.example.com:443#TrojanPct", opts);
+    defer n5.deinit(a);
+    try std.testing.expectEqualStrings("p:a/b=c@d%zz", n5.password.?);
 }

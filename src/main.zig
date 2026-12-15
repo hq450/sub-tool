@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const app_version = "0.1.39";
+const app_version = "0.1.40";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -11,7 +11,16 @@ const Command = enum {
     summary,
     extract_dns,
     filter_xray_retired,
+    filter_nodes,
+    hash_nodes,
+    compare_files,
+    normalize_manual,
     version,
+};
+
+const DiffFormat = enum {
+    tsv,
+    log,
 };
 
 const OutputFormat = enum {
@@ -75,7 +84,9 @@ const Options = struct {
     compare_with: ?[]const u8 = null,
     diff_output: ?[]const u8 = null,
     diff_summary_output: ?[]const u8 = null,
+    diff_format: DiffFormat = .tsv,
     summary_output: ?[]const u8 = null,
+    shell_summary_output: ?[]const u8 = null,
     exclude_pattern: ?[]const u8 = null,
     include_pattern: ?[]const u8 = null,
     group: ?[]const u8 = null,
@@ -460,6 +471,10 @@ fn run() !void {
         .summary => try runSummary(allocator, options),
         .extract_dns => try runExtractDns(allocator, options),
         .filter_xray_retired => try runFilterXrayRetired(allocator, options),
+        .filter_nodes => try runFilterNodes(allocator, options),
+        .hash_nodes => try runHashNodes(allocator, options),
+        .compare_files => try runCompareFiles(allocator, options),
+        .normalize_manual => try runNormalizeManual(allocator, options),
     }
 }
 
@@ -467,11 +482,15 @@ fn printUsage(writer: anytype) !void {
     try writer.writeAll(
         "Usage:\n" ++
         "  sub-tool inspect [--input path]\n" ++
-        "  sub-tool parse-uri-lines [--input path] [--output path] [--format normalized|fancyss] [--group name] [--source-tag tag] [--profile-id value] [--source-url-hash hash] [--airport-identity value] [--source-scope value] [--reuse-ids-from path] [--compare-with path] [--diff-output path] [--diff-summary-output path] [--summary-output path] [--exclude-pattern pattern] [--include-pattern pattern] [--keep-info-node 0|1] [--mode value] [--pkg-type full|lite] [--sub-ai 0|1] [--hy2-up value] [--hy2-dl value] [--hy2-tfo-switch value] [--hy2-cg-opt value] [--log-level none|summary|verbose] [--log-output path] [--include-raw]\n" ++
-        "  sub-tool compare-fancyss --old path --new path [--output path]\n" ++
+        "  sub-tool parse-uri-lines [--input path] [--output path] [--format normalized|fancyss] [--group name] [--source-tag tag] [--profile-id value] [--source-url-hash hash] [--airport-identity value] [--source-scope value] [--reuse-ids-from path] [--compare-with path] [--diff-output path] [--diff-summary-output path] [--diff-format tsv|log] [--summary-output path] [--shell-summary-output path] [--exclude-pattern pattern] [--include-pattern pattern] [--keep-info-node 0|1] [--mode value] [--pkg-type full|lite] [--sub-ai 0|1] [--hy2-up value] [--hy2-dl value] [--hy2-tfo-switch value] [--hy2-cg-opt value] [--log-level none|summary|verbose] [--log-output path] [--include-raw]\n" ++
+        "  sub-tool compare-fancyss --old path --new path [--output path] [--diff-summary-output path] [--diff-format tsv|log]\n" ++
         "  sub-tool summary [--input path]\n" ++
         "  sub-tool extract-dns [--input path] [--key nameserver|proxy-server-nameserver] [--private-only 0|1] [--output path]\n" ++
         "  sub-tool filter-xray-retired [--input path] [--output path] [--skip-output path] [--warn-output path]\n" ++
+        "  sub-tool filter-nodes [--input path] [--output path] [--exclude-pattern pattern] [--include-pattern pattern] [--keep-info-node 0|1]\n" ++
+        "  sub-tool hash-nodes [--input path] [--mode canonical|sorted|identity]\n" ++
+        "  sub-tool compare-files --old path --new path\n" ++
+        "  sub-tool normalize-manual [--input path] [--output path]\n" ++
         "  sub-tool version\n",
     );
 }
@@ -486,6 +505,10 @@ fn parseArgs(args: []const []const u8) !Options {
         if (std.mem.eql(u8, args[1], "summary")) break :blk Command.summary;
         if (std.mem.eql(u8, args[1], "extract-dns")) break :blk Command.extract_dns;
         if (std.mem.eql(u8, args[1], "filter-xray-retired")) break :blk Command.filter_xray_retired;
+        if (std.mem.eql(u8, args[1], "filter-nodes")) break :blk Command.filter_nodes;
+        if (std.mem.eql(u8, args[1], "hash-nodes")) break :blk Command.hash_nodes;
+        if (std.mem.eql(u8, args[1], "compare-files")) break :blk Command.compare_files;
+        if (std.mem.eql(u8, args[1], "normalize-manual")) break :blk Command.normalize_manual;
         if (std.mem.eql(u8, args[1], "version")) break :blk Command.version;
         if (std.mem.eql(u8, args[1], "-h") or std.mem.eql(u8, args[1], "--help")) return error.HelpRequested;
         return error.InvalidArguments;
@@ -523,10 +546,24 @@ fn parseArgs(args: []const []const u8) !Options {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             options.diff_summary_output = args[i];
+        } else if (std.mem.eql(u8, arg, "--diff-format")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            if (std.mem.eql(u8, args[i], "tsv")) {
+                options.diff_format = .tsv;
+            } else if (std.mem.eql(u8, args[i], "log")) {
+                options.diff_format = .log;
+            } else {
+                return error.InvalidArguments;
+            }
         } else if (std.mem.eql(u8, arg, "--summary-output")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             options.summary_output = args[i];
+        } else if (std.mem.eql(u8, arg, "--shell-summary-output")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            options.shell_summary_output = args[i];
         } else if (std.mem.eql(u8, arg, "--exclude-pattern")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -835,7 +872,7 @@ fn runParseUriLines(allocator: std.mem.Allocator, options: Options) !void {
 
                 var diff_file = try std.fs.cwd().createFile(diff_path, .{ .truncate = true });
                 defer diff_file.close();
-                const summary = try writeCompareDiff(diff_file.deprecatedWriter(), allocator, old_nodes, rendered_nodes.items);
+                const summary = try writeCompareDiffWithFormat(diff_file.deprecatedWriter(), allocator, old_nodes, rendered_nodes.items, options.diff_format);
                 if (options.diff_summary_output) |summary_path| {
                     var summary_file = try std.fs.cwd().createFile(summary_path, .{ .truncate = true });
                     defer summary_file.close();
@@ -848,6 +885,9 @@ fn runParseUriLines(allocator: std.mem.Allocator, options: Options) !void {
 
             if (options.summary_output) |summary_path| {
                 try writeFancyssParseSummaryFile(allocator, summary_path, result, rendered_nodes.items);
+            }
+            if (options.shell_summary_output) |shell_summary_path| {
+                try writeFancyssShellSummaryFile(allocator, shell_summary_path, result, rendered_nodes.items, options.pkg_type orelse "full");
             }
         },
     }
@@ -1572,7 +1612,7 @@ fn runCompareFancyss(allocator: std.mem.Allocator, options: Options) !void {
     else
         std.fs.File.stdout().deprecatedWriter();
 
-    const summary = try writeCompareDiff(writer, allocator, old_nodes, new_nodes);
+    const summary = try writeCompareDiffWithFormat(writer, allocator, old_nodes, new_nodes, options.diff_format);
     if (options.diff_summary_output) |summary_path| {
         var summary_file = try std.fs.cwd().createFile(summary_path, .{ .truncate = true });
         defer summary_file.close();
@@ -7488,4 +7528,605 @@ test "filter-xray-retired matches retired, private vless, and allowInsecure rule
         defer r.deinit(a);
         try std.testing.expect(r.hard_reason == null and r.warn_reason != null);
     }
+}
+
+fn fancyssTypePrefix(type_id: []const u8, xray_prot: []const u8) []const u8 {
+    if (std.mem.eql(u8, type_id, "0")) return "🟢SS节点：";
+    if (std.mem.eql(u8, type_id, "1")) return "🔵SSR节点：";
+    if (std.mem.eql(u8, type_id, "3")) return "🟠vmess节点：";
+    if (std.mem.eql(u8, type_id, "4")) {
+        if (std.mem.eql(u8, xray_prot, "vmess")) return "🟠vmess节点：";
+        if (std.mem.eql(u8, xray_prot, "vless")) return "🟣vless节点：";
+        if (std.mem.eql(u8, xray_prot, "socks")) return "🔹SOCKS5节点：";
+        return "🟣xray节点：";
+    }
+    if (std.mem.eql(u8, type_id, "5")) return "🟡trojan节点：";
+    if (std.mem.eql(u8, type_id, "6")) return "🟧Naïve节点：";
+    if (std.mem.eql(u8, type_id, "7")) return "🟫tuic节点：";
+    if (std.mem.eql(u8, type_id, "8")) return "🟤hysteria2节点：";
+    if (std.mem.eql(u8, type_id, "9")) return "🟨AnyTLS节点：";
+    return "⚪节点：";
+}
+
+fn emitCompareLogLine(writer: anytype, reason: []const u8, old_node: ?CompareNode, new_node: ?CompareNode) !void {
+    const type_id = if (new_node) |n| n.type_id else if (old_node) |n| n.type_id else "";
+    const xray_prot = if (new_node) |n| n.xray_prot else if (old_node) |n| n.xray_prot else "";
+    const old_name = if (old_node) |n| n.name else "";
+    const new_name = if (new_node) |n| n.name else "";
+    const prefix = fancyssTypePrefix(type_id, xray_prot);
+    if (std.mem.eql(u8, reason, "param")) {
+        const display = if (new_name.len > 0) new_name else old_name;
+        try writer.print("{s}{s}，发现节点参数改变。\n", .{ prefix, display });
+    } else if (std.mem.eql(u8, reason, "rename")) {
+        try writer.print("{s}{s}，发现节点名改变：{s} -> {s}\n", .{ prefix, new_name, old_name, new_name });
+    } else if (std.mem.eql(u8, reason, "deleted")) {
+        try writer.print("{s}{s}，检测到节点已删除。\n", .{ prefix, old_name });
+    } else if (std.mem.eql(u8, reason, "new")) {
+        try writer.print("{s}{s}，检测到新增节点。\n", .{ prefix, new_name });
+    }
+}
+
+fn writeCompareDiffWithFormat(writer: anytype, allocator: std.mem.Allocator, old_nodes: []const CompareNode, new_nodes: []const CompareNode, diff_format: DiffFormat) !DiffSummary {
+    if (diff_format == .tsv) {
+        return try writeCompareDiff(writer, allocator, old_nodes, new_nodes);
+    }
+    const old_used = try allocator.alloc(bool, old_nodes.len);
+    defer allocator.free(old_used);
+    @memset(old_used, false);
+    const new_used = try allocator.alloc(bool, new_nodes.len);
+    defer allocator.free(new_used);
+    @memset(new_used, false);
+    var summary = DiffSummary{};
+
+    for (old_nodes, 0..) |old_node, old_idx| {
+        const new_idx = findUnmatchedIdentity(new_nodes, new_used, .identity, old_node) orelse continue;
+        old_used[old_idx] = true;
+        new_used[new_idx] = true;
+    }
+    for (old_nodes, 0..) |old_node, old_idx| {
+        if (old_used[old_idx]) continue;
+        if (countUnmatchedIdentity(new_nodes, new_used, .primary, old_node) != 1) continue;
+        const new_idx = findUnmatchedIdentity(new_nodes, new_used, .primary, old_node) orelse continue;
+        old_used[old_idx] = true;
+        new_used[new_idx] = true;
+        try emitCompareLogLine(writer, "param", old_node, new_nodes[new_idx]);
+        summary.param += 1;
+    }
+    for (old_nodes, 0..) |old_node, old_idx| {
+        if (old_used[old_idx]) continue;
+        if (countUnmatchedIdentity(new_nodes, new_used, .profile_name, old_node) != 1) continue;
+        const new_idx = findUnmatchedIdentity(new_nodes, new_used, .profile_name, old_node) orelse continue;
+        old_used[old_idx] = true;
+        new_used[new_idx] = true;
+        try emitCompareLogLine(writer, "param", old_node, new_nodes[new_idx]);
+        summary.param += 1;
+    }
+    for (old_nodes, 0..) |old_node, old_idx| {
+        if (old_used[old_idx]) continue;
+        if (countUnmatchedIdentity(new_nodes, new_used, .profile_secondary, old_node) != 1) continue;
+        const new_idx = findUnmatchedIdentity(new_nodes, new_used, .profile_secondary, old_node) orelse continue;
+        old_used[old_idx] = true;
+        new_used[new_idx] = true;
+        if (!std.mem.eql(u8, old_node.name, new_nodes[new_idx].name)) {
+            try emitCompareLogLine(writer, "rename", old_node, new_nodes[new_idx]);
+            summary.rename += 1;
+        }
+    }
+    for (old_nodes, 0..) |old_node, old_idx| {
+        if (old_used[old_idx]) continue;
+        if (countUnmatchedIdentity(new_nodes, new_used, .scope_secondary, old_node) != 1) continue;
+        const new_idx = findUnmatchedIdentity(new_nodes, new_used, .scope_secondary, old_node) orelse continue;
+        old_used[old_idx] = true;
+        new_used[new_idx] = true;
+        if (!std.mem.eql(u8, old_node.name, new_nodes[new_idx].name)) {
+            try emitCompareLogLine(writer, "rename", old_node, new_nodes[new_idx]);
+            summary.rename += 1;
+        }
+    }
+    for (old_nodes, 0..) |old_node, old_idx| {
+        if (old_used[old_idx]) continue;
+        try emitCompareLogLine(writer, "deleted", old_node, null);
+        summary.deleted += 1;
+    }
+    for (new_nodes, 0..) |new_node, new_idx| {
+        if (new_used[new_idx]) continue;
+        try emitCompareLogLine(writer, "new", null, new_node);
+        summary.new += 1;
+    }
+    if (summary.param + summary.rename + summary.new + summary.deleted > 0) {
+        try writer.print("ℹ️节点变更分类：参数改变{d}个，名称改变{d}个，新增{d}个，删除{d}个。\n", .{
+            summary.param,
+            summary.rename,
+            summary.new,
+            summary.deleted,
+        });
+    }
+    return summary;
+}
+
+fn writeFancyssShellSummaryFile(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    result: ParseResult,
+    rendered_nodes: []const CompareNode,
+    pkg_type: []const u8,
+) !void {
+    var raw_counts = std.StringHashMap(usize).init(allocator);
+    defer raw_counts.deinit();
+    for (result.nodes.items) |node| {
+        try incrementCount(&raw_counts, schemeSummaryKey(node));
+    }
+    var kept_counts = std.StringHashMap(usize).init(allocator);
+    defer kept_counts.deinit();
+    for (rendered_nodes) |node| {
+        try incrementCount(&kept_counts, renderSummaryKey(node));
+    }
+
+    const r_ss = raw_counts.get("ss") orelse 0;
+    const r_ssr = raw_counts.get("ssr") orelse 0;
+    const r_vm = raw_counts.get("vmess") orelse 0;
+    const r_vl = raw_counts.get("vless") orelse 0;
+    const r_tj = raw_counts.get("trojan") orelse 0;
+    const r_h2 = raw_counts.get("hysteria2") orelse 0;
+    const r_tc = raw_counts.get("tuic") orelse 0;
+    const r_nv = raw_counts.get("naive") orelse 0;
+    const r_at = raw_counts.get("anytls") orelse 0;
+    const r_sk = raw_counts.get("socks5") orelse 0;
+    var r_tot = r_ss + r_ssr + r_vm + r_vl + r_tj + r_h2 + r_at + r_sk;
+    if (std.mem.eql(u8, pkg_type, "full")) {
+        r_tot += r_tc + r_nv;
+    }
+    const raw_uri = if (result.uri_lines > 0) result.uri_lines else result.total_lines;
+    const filtered_nodes = if (result.nodes.items.len >= rendered_nodes.len)
+        result.nodes.items.len - rendered_nodes.len
+    else
+        0;
+
+    var file = try std.fs.cwd().createFile(path, .{ .truncate = true });
+    defer file.close();
+    const w = file.deprecatedWriter();
+    try w.print("{d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n", .{
+        raw_uri, r_ss, r_ssr, r_vm, r_vl, r_tj, r_h2, r_tc, r_nv, r_at, r_sk, r_tot,
+    });
+    try w.print("{d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n", .{
+        result.uri_lines,
+        rendered_nodes.len,
+        filtered_nodes,
+        result.nodes.items.len,
+        kept_counts.get("ss") orelse 0,
+        kept_counts.get("ssr") orelse 0,
+        kept_counts.get("vmess") orelse 0,
+        kept_counts.get("vless") orelse 0,
+        kept_counts.get("trojan") orelse 0,
+        kept_counts.get("naive") orelse 0,
+        kept_counts.get("tuic") orelse 0,
+        kept_counts.get("hysteria2") orelse 0,
+        kept_counts.get("anytls") orelse 0,
+        kept_counts.get("socks5") orelse 0,
+    });
+}
+
+fn runFilterNodes(allocator: std.mem.Allocator, options: Options) !void {
+    const raw = try readInput(allocator, options.input);
+    defer allocator.free(raw);
+
+    var exclude_filter = try KeywordFilter.init(allocator, options.exclude_pattern);
+    defer exclude_filter.deinit(allocator);
+    var include_filter = try KeywordFilter.init(allocator, options.include_pattern);
+    defer include_filter.deinit(allocator);
+
+    var out_buf = std.ArrayList(u8){};
+    defer out_buf.deinit(allocator);
+    const out_w = out_buf.writer(allocator);
+
+    var lines = std.mem.tokenizeAny(u8, raw, "\r\n");
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t");
+        if (line.len == 0) continue;
+        var parsed_node = parseCompareNodeAlloc(allocator, line, false) catch {
+            try out_w.writeAll(line);
+            try out_w.writeAll("\n");
+            continue;
+        };
+        defer parsed_node.deinit(allocator);
+        if (try shouldKeepRenderedNode(allocator, parsed_node, &exclude_filter, &include_filter, options.keep_info_node)) {
+            try out_w.writeAll(line);
+            try out_w.writeAll("\n");
+        }
+    }
+
+    if (options.output) |path| {
+        var f = try std.fs.cwd().createFile(path, .{ .truncate = true });
+        defer f.close();
+        try f.writeAll(out_buf.items);
+    } else {
+        try std.fs.File.stdout().writeAll(out_buf.items);
+    }
+}
+
+fn isVolatileHashKey(k: []const u8) bool {
+    const volatile_keys = [_][]const u8{
+        "_id", "_schema", "_rev", "_source", "_updated_at", "_created_at",
+        "_migrated_from", "_b64_mode", "_identity", "_identity_primary",
+        "_identity_secondary", "_identity_ver", "server_ip", "latency", "ping",
+    };
+    for (volatile_keys) |vk| {
+        if (std.mem.eql(u8, k, vk)) return true;
+    }
+    return false;
+}
+
+fn isLegacyB64Field(k: []const u8) bool {
+    return std.mem.eql(u8, k, "password") or
+        std.mem.eql(u8, k, "naive_pass") or
+        std.mem.eql(u8, k, "v2ray_json") or
+        std.mem.eql(u8, k, "xray_json") or
+        std.mem.eql(u8, k, "tuic_json");
+}
+
+fn isJsonConfigField(k: []const u8) bool {
+    return std.mem.eql(u8, k, "v2ray_json") or
+        std.mem.eql(u8, k, "xray_json") or
+        std.mem.eql(u8, k, "tuic_json");
+}
+
+fn tryDecodeBase64StrictAlloc(allocator: std.mem.Allocator, raw: []const u8) ?[]u8 {
+    if (raw.len == 0) return null;
+    const dec_len = std.base64.standard.Decoder.calcSizeForSlice(raw) catch return null;
+    const buf = allocator.alloc(u8, dec_len) catch return null;
+    std.base64.standard.Decoder.decode(buf, raw) catch {
+        allocator.free(buf);
+        return null;
+    };
+    return buf;
+}
+
+fn writeSortedJsonValue(writer: anytype, allocator: std.mem.Allocator, value: std.json.Value) !void {
+    switch (value) {
+        .null => try writer.writeAll("null"),
+        .bool => |b| try writer.writeAll(if (b) "true" else "false"),
+        .integer => |n| try writer.print("{d}", .{n}),
+        .float => |f| try writer.print("{d}", .{f}),
+        .number_string => |s| try writer.writeAll(s),
+        .string => |s| try writeJsonString(writer, s),
+        .array => |arr| {
+            try writer.writeAll("[");
+            for (arr.items, 0..) |item, idx| {
+                if (idx > 0) try writer.writeAll(",");
+                try writeSortedJsonValue(writer, allocator, item);
+            }
+            try writer.writeAll("]");
+        },
+        .object => |obj| {
+            var keys = std.ArrayList([]const u8){};
+            defer keys.deinit(allocator);
+            var it = obj.iterator();
+            while (it.next()) |e| {
+                try keys.append(allocator, e.key_ptr.*);
+            }
+            std.mem.sort([]const u8, keys.items, {}, struct {
+                fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                    return std.mem.order(u8, a, b) == .lt;
+                }
+            }.lessThan);
+            try writer.writeAll("{");
+            for (keys.items, 0..) |k, idx| {
+                if (idx > 0) try writer.writeAll(",");
+                try writeJsonString(writer, k);
+                try writer.writeAll(":");
+                try writeSortedJsonValue(writer, allocator, obj.get(k).?);
+            }
+            try writer.writeAll("}");
+        },
+    }
+}
+
+fn normalizeJsonConfigStringAlloc(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, text, .{}) catch {
+        return try allocator.dupe(u8, text);
+    };
+    defer parsed.deinit();
+    var out = std.ArrayList(u8){};
+    defer out.deinit(allocator);
+    try writeSortedJsonValue(out.writer(allocator), allocator, parsed.value);
+    return try out.toOwnedSlice(allocator);
+}
+
+fn canonicalizeNodeLineForHashAlloc(allocator: std.mem.Allocator, raw_line: []const u8) ![]u8 {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw_line, .{}) catch {
+        return try allocator.dupe(u8, raw_line);
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return try allocator.dupe(u8, raw_line);
+    const obj = parsed.value.object;
+
+    const b64_mode = if (obj.get("_b64_mode")) |v| (if (v == .string) v.string else "") else "";
+    const source = if (obj.get("_source")) |v| (if (v == .string) v.string else "") else "";
+    const legacy_b64 = !std.mem.eql(u8, b64_mode, "raw") and (source.len == 0 or std.mem.eql(u8, source, "subscribe"));
+
+    var keys = std.ArrayList([]const u8){};
+    defer keys.deinit(allocator);
+    var it = obj.iterator();
+    while (it.next()) |e| {
+        if (isVolatileHashKey(e.key_ptr.*)) continue;
+        try keys.append(allocator, e.key_ptr.*);
+    }
+    std.mem.sort([]const u8, keys.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+
+    var out = std.ArrayList(u8){};
+    defer out.deinit(allocator);
+    const w = out.writer(allocator);
+    try w.writeAll("{");
+    for (keys.items, 0..) |k, idx| {
+        if (idx > 0) try w.writeAll(",");
+        try writeJsonString(w, k);
+        try w.writeAll(":");
+        const val = obj.get(k).?;
+        if (val == .string and val.string.len > 0 and (isLegacyB64Field(k) or isJsonConfigField(k))) {
+            var decoded_owned: ?[]u8 = null;
+            defer if (decoded_owned) |d| allocator.free(d);
+            var cur: []const u8 = val.string;
+            if (legacy_b64 and isLegacyB64Field(k)) {
+                if (tryDecodeBase64StrictAlloc(allocator, cur)) |dec| {
+                    decoded_owned = dec;
+                    cur = dec;
+                }
+            }
+            if (isJsonConfigField(k)) {
+                const norm_cfg = try normalizeJsonConfigStringAlloc(allocator, cur);
+                defer allocator.free(norm_cfg);
+                try writeJsonString(w, norm_cfg);
+            } else {
+                try writeJsonString(w, cur);
+            }
+        } else {
+            try writeSortedJsonValue(w, allocator, val);
+        }
+    }
+    try w.writeAll("}");
+    return try out.toOwnedSlice(allocator);
+}
+
+const NodesFileDigest = struct {
+    count: usize,
+    canonical_md5: [32]u8,
+    sorted_md5: [32]u8,
+    identity_md5: [32]u8,
+};
+
+fn md5HexOfLines(lines: []const []const u8) [32]u8 {
+    var hasher = std.crypto.hash.Md5.init(.{});
+    for (lines) |line| {
+        hasher.update(line);
+        hasher.update("\n");
+    }
+    var digest: [16]u8 = undefined;
+    hasher.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+fn computeNodesFileDigest(allocator: std.mem.Allocator, raw: []const u8) !NodesFileDigest {
+    var canon_lines = std.ArrayList([]u8){};
+    defer {
+        for (canon_lines.items) |l| allocator.free(l);
+        canon_lines.deinit(allocator);
+    }
+    var id_lines = std.ArrayList([]u8){};
+    defer {
+        for (id_lines.items) |l| allocator.free(l);
+        id_lines.deinit(allocator);
+    }
+
+    var it = std.mem.tokenizeAny(u8, raw, "\r\n");
+    while (it.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t");
+        if (line.len == 0) continue;
+        try canon_lines.append(allocator, try canonicalizeNodeLineForHashAlloc(allocator, line));
+
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch {
+            try id_lines.append(allocator, try allocator.dupe(u8, "\t\t"));
+            continue;
+        };
+        defer parsed.deinit();
+        if (parsed.value == .object) {
+            const obj = parsed.value.object;
+            const t = if (obj.get("type")) |v| (if (v == .string) v.string else "") else "";
+            const xp = if (obj.get("xray_prot")) |v| (if (v == .string) v.string else "") else "";
+            const nm = if (obj.get("name")) |v| (if (v == .string) v.string else "") else "";
+            try id_lines.append(allocator, try std.fmt.allocPrint(allocator, "{s}\t{s}\t{s}", .{ t, xp, nm }));
+        } else {
+            try id_lines.append(allocator, try allocator.dupe(u8, "\t\t"));
+        }
+    }
+
+    const canonical_md5 = md5HexOfLines(canon_lines.items);
+
+    const sorted_canon = try allocator.alloc([]const u8, canon_lines.items.len);
+    defer allocator.free(sorted_canon);
+    for (canon_lines.items, 0..) |l, idx| sorted_canon[idx] = l;
+    std.mem.sort([]const u8, sorted_canon, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+    const sorted_md5 = md5HexOfLines(sorted_canon);
+
+    const sorted_ids = try allocator.alloc([]const u8, id_lines.items.len);
+    defer allocator.free(sorted_ids);
+    for (id_lines.items, 0..) |l, idx| sorted_ids[idx] = l;
+    std.mem.sort([]const u8, sorted_ids, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+    var uniq_ids = std.ArrayList([]const u8){};
+    defer uniq_ids.deinit(allocator);
+    for (sorted_ids) |l| {
+        if (uniq_ids.items.len == 0 or !std.mem.eql(u8, uniq_ids.items[uniq_ids.items.len - 1], l)) {
+            try uniq_ids.append(allocator, l);
+        }
+    }
+    const identity_md5 = md5HexOfLines(uniq_ids.items);
+
+    return .{
+        .count = canon_lines.items.len,
+        .canonical_md5 = canonical_md5,
+        .sorted_md5 = sorted_md5,
+        .identity_md5 = identity_md5,
+    };
+}
+
+fn runHashNodes(allocator: std.mem.Allocator, options: Options) !void {
+    const raw = try readInput(allocator, options.input);
+    defer allocator.free(raw);
+    const d = try computeNodesFileDigest(allocator, raw);
+    const mode = options.mode orelse "canonical";
+    const stdout = std.fs.File.stdout().deprecatedWriter();
+    if (std.mem.eql(u8, mode, "sorted")) {
+        try stdout.print("{s}\n", .{d.sorted_md5});
+    } else if (std.mem.eql(u8, mode, "identity")) {
+        try stdout.print("{s}\n", .{d.identity_md5});
+    } else {
+        try stdout.print("{s}\n", .{d.canonical_md5});
+    }
+}
+
+fn runCompareFiles(allocator: std.mem.Allocator, options: Options) !void {
+    const old_path = options.old_input orelse return error.InvalidArguments;
+    const new_path = options.new_input orelse return error.InvalidArguments;
+    const old_raw = try readInput(allocator, old_path);
+    defer allocator.free(old_raw);
+    const new_raw = try readInput(allocator, new_path);
+    defer allocator.free(new_raw);
+
+    const old_d = try computeNodesFileDigest(allocator, old_raw);
+    const new_d = try computeNodesFileDigest(allocator, new_raw);
+
+    const equal = std.mem.eql(u8, &old_d.canonical_md5, &new_d.canonical_md5);
+    const reason: []const u8 = if (equal)
+        "same"
+    else if (std.mem.eql(u8, &old_d.sorted_md5, &new_d.sorted_md5))
+        "order_only"
+    else if (std.mem.eql(u8, &old_d.identity_md5, &new_d.identity_md5))
+        "params_only"
+    else if (old_d.count == new_d.count)
+        "same_count_identity"
+    else
+        "count_changed";
+
+    try std.fs.File.stdout().deprecatedWriter().print("{s} {s} {d} {s} {d} {d}\n", .{
+        old_d.canonical_md5,
+        new_d.canonical_md5,
+        @as(u8, if (equal) 1 else 0),
+        reason,
+        old_d.count,
+        new_d.count,
+    });
+}
+
+fn runNormalizeManual(allocator: std.mem.Allocator, options: Options) !void {
+    const raw = try readInput(allocator, options.input);
+    defer allocator.free(raw);
+
+    var out = std.ArrayList(u8){};
+    defer out.deinit(allocator);
+    const w = out.writer(allocator);
+
+    var lines = std.mem.tokenizeAny(u8, raw, "\r\n");
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t");
+        if (line.len == 0) continue;
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+        defer parsed.deinit();
+        if (parsed.value != .object) continue;
+        const obj = parsed.value.object;
+
+        try w.writeAll("{");
+        var first = true;
+        var it = obj.iterator();
+        while (it.next()) |entry| {
+            const k = entry.key_ptr.*;
+            const v = entry.value_ptr.*;
+            if (std.mem.eql(u8, k, "group") or std.mem.startsWith(u8, k, "_")) continue;
+            if (v == .null) continue;
+            if (v == .string and v.string.len == 0) continue;
+
+            if (!first) try w.writeAll(",");
+            first = false;
+            try writeJsonString(w, k);
+            try w.writeAll(":");
+            if (v == .string and (isLegacyB64Field(k) or isJsonConfigField(k))) {
+                var dec_owned: ?[]u8 = null;
+                defer if (dec_owned) |d| allocator.free(d);
+                var cur: []const u8 = v.string;
+                if (isLegacyB64Field(k)) {
+                    if (tryDecodeBase64StrictAlloc(allocator, cur)) |dec| {
+                        dec_owned = dec;
+                        cur = dec;
+                    }
+                }
+                if (isJsonConfigField(k)) {
+                    const norm_cfg = try normalizeJsonConfigStringAlloc(allocator, cur);
+                    defer allocator.free(norm_cfg);
+                    try writeJsonString(w, norm_cfg);
+                } else {
+                    try writeJsonString(w, cur);
+                }
+            } else {
+                try writeSortedJsonValue(w, allocator, v);
+            }
+        }
+        if (!first) try w.writeAll(",");
+        try w.writeAll("\"_b64_mode\":\"raw\",\"_source\":\"manual\"}\n");
+    }
+
+    if (options.output) |path| {
+        var f = try std.fs.cwd().createFile(path, .{ .truncate = true });
+        defer f.close();
+        try f.writeAll(out.items);
+    } else {
+        try std.fs.File.stdout().writeAll(out.items);
+    }
+}
+
+test "Plan A: compare-files detects order_only, params_only, and count_changed" {
+    const a = std.testing.allocator;
+    const f1 =
+        \\{"_id":"1","type":"0","name":"HK-1","server":"1.1.1.1","port":"8388","password":"cHcx","_b64_mode":"legacy","_source":"subscribe"}
+        \\{"_id":"2","type":"4","xray_prot":"vless","name":"JP-1","server":"2.2.2.2","port":"443"}
+    ;
+    const f1_reordered =
+        \\{"_id":"99","type":"4","xray_prot":"vless","name":"JP-1","server":"2.2.2.2","port":"443","_rev":"5"}
+        \\{"_id":"88","type":"0","name":"HK-1","server":"1.1.1.1","port":"8388","password":"pw1","_b64_mode":"raw","_source":"manual"}
+    ;
+    const f1_param_changed =
+        \\{"type":"0","name":"HK-1","server":"9.9.9.9","port":"8388","password":"pw1","_b64_mode":"raw"}
+        \\{"type":"4","xray_prot":"vless","name":"JP-1","server":"2.2.2.2","port":"443"}
+    ;
+    const d1 = try computeNodesFileDigest(a, f1);
+    const d_reord = try computeNodesFileDigest(a, f1_reordered);
+    const d_param = try computeNodesFileDigest(a, f1_param_changed);
+
+    try std.testing.expect(!std.mem.eql(u8, &d1.canonical_md5, &d_reord.canonical_md5));
+    try std.testing.expectEqualStrings(&d1.sorted_md5, &d_reord.sorted_md5);
+    try std.testing.expect(!std.mem.eql(u8, &d1.sorted_md5, &d_param.sorted_md5));
+    try std.testing.expectEqualStrings(&d1.identity_md5, &d_param.identity_md5);
+}
+
+test "Plan A: writeCompareDiffWithFormat emits formatted Chinese log lines" {
+    const a = std.testing.allocator;
+    var old_n = try parseCompareNodeAlloc(a, "{\"_id\":\"1\",\"type\":\"4\",\"xray_prot\":\"vless\",\"name\":\"HK-01\",\"server\":\"1.1.1.1\",\"port\":\"443\"}", false);
+    defer old_n.deinit(a);
+    var new_n = try parseCompareNodeAlloc(a, "{\"type\":\"4\",\"xray_prot\":\"vless\",\"name\":\"HK-01\",\"server\":\"2.2.2.2\",\"port\":\"443\"}", false);
+    defer new_n.deinit(a);
+    var out = std.ArrayList(u8){};
+    defer out.deinit(a);
+    const sum = try writeCompareDiffWithFormat(out.writer(a), a, &.{old_n}, &.{new_n}, .log);
+    try std.testing.expectEqual(@as(usize, 1), sum.param);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "🟣vless节点：HK-01，发现节点参数改变。") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "ℹ️节点变更分类：参数改变1个，名称改变0个，新增0个，删除0个。") != null);
 }

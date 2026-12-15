@@ -4,7 +4,7 @@ const c_regex = @cImport({
     @cInclude("regex.h");
 });
 
-const app_version = "0.1.41";
+const app_version = "0.1.42";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -3266,7 +3266,7 @@ fn parseClashYamlIntoResult(allocator: std.mem.Allocator, content: []const u8, o
                 idx += 1;
                 continue;
             }
-            if (std.mem.eql(u8, trimmed, "proxies:")) {
+            if (std.mem.eql(u8, trimmed, "proxies:") or std.mem.eql(u8, trimmed, "Proxy:")) {
                 in_proxies = true;
                 proxies_indent = countLeadingSpaces(raw_line);
             }
@@ -3280,8 +3280,9 @@ fn parseClashYamlIntoResult(allocator: std.mem.Allocator, content: []const u8, o
         }
 
         const indent = countLeadingSpaces(raw_line);
-        if (indent <= proxies_indent and !std.mem.startsWith(u8, trimmed, "- ")) break;
-        if (!std.mem.startsWith(u8, trimmed, "- ")) {
+        const is_item = std.mem.eql(u8, trimmed, "-") or std.mem.startsWith(u8, trimmed, "- ");
+        if (indent <= proxies_indent and !is_item) break;
+        if (!is_item) {
             idx += 1;
             continue;
         }
@@ -3315,9 +3316,10 @@ fn parseClashProxyBlock(allocator: std.mem.Allocator, lines: []const []const u8,
     const first_line = lines[start_idx];
     const item_indent = countLeadingSpaces(first_line);
     const trimmed_first = std.mem.trim(u8, trimYamlComment(first_line), " \t");
-    if (!std.mem.startsWith(u8, trimmed_first, "- ")) return error.InvalidUri;
+    const is_bare_dash = std.mem.eql(u8, trimmed_first, "-");
+    if (!is_bare_dash and !std.mem.startsWith(u8, trimmed_first, "- ")) return error.InvalidUri;
 
-    const first_rest = std.mem.trim(u8, trimmed_first[2..], " \t");
+    const first_rest = if (is_bare_dash) "" else std.mem.trim(u8, trimmed_first[2..], " \t");
     if (first_rest.len > 0) {
         if (first_rest[0] == '{') {
             if (first_rest.len < 2 or first_rest[first_rest.len - 1] != '}') return error.InvalidUri;
@@ -3341,7 +3343,8 @@ fn parseClashProxyBlock(allocator: std.mem.Allocator, lines: []const []const u8,
 
         const indent = countLeadingSpaces(raw_line);
         if (indent <= proxies_indent) break;
-        if (indent == item_indent and std.mem.startsWith(u8, trimmed, "- ")) break;
+        const is_next_item = std.mem.eql(u8, trimmed, "-") or std.mem.startsWith(u8, trimmed, "- ");
+        if (indent == item_indent and is_next_item) break;
 
         while (stack_len > 0 and indent <= stack[stack_len - 1].indent) {
             stack_len -= 1;
@@ -3595,7 +3598,10 @@ fn trimYamlComment(line: []const u8) []const u8 {
 
 fn splitYamlKeyValue(line: []const u8) ?struct { key: []const u8, value: []const u8 } {
     const colon = findTopLevelColon(line) orelse return null;
-    const key = std.mem.trim(u8, line[0..colon], " \t");
+    var key = std.mem.trim(u8, line[0..colon], " \t");
+    if (key.len >= 2 and ((key[0] == '"' and key[key.len - 1] == '"') or (key[0] == '\'' and key[key.len - 1] == '\''))) {
+        key = key[1 .. key.len - 1];
+    }
     const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
     if (key.len == 0) return null;
     return .{ .key = key, .value = value };
@@ -7978,15 +7984,79 @@ fn isJsonConfigField(k: []const u8) bool {
         std.mem.eql(u8, k, "tuic_json");
 }
 
-fn tryDecodeBase64StrictAlloc(allocator: std.mem.Allocator, raw: []const u8) ?[]u8 {
+fn tryDecodeBase64SmartAlloc(allocator: std.mem.Allocator, raw: []const u8) ?[]u8 {
     if (raw.len == 0) return null;
-    const dec_len = std.base64.standard.Decoder.calcSizeForSlice(raw) catch return null;
+    var norm = std.ArrayList(u8){};
+    defer norm.deinit(allocator);
+    for (raw) |ch| {
+        switch (ch) {
+            ' ', '\t', '\r', '\n' => continue,
+            '-' => norm.append(allocator, '+') catch return null,
+            '_' => norm.append(allocator, '/') catch return null,
+            'A'...'Z', 'a'...'z', '0'...'9', '+', '/', '=' => norm.append(allocator, ch) catch return null,
+            else => return null,
+        }
+    }
+    if (norm.items.len == 0 or norm.items.len % 4 == 1) return null;
+    while (norm.items.len % 4 != 0) {
+        norm.append(allocator, '=') catch return null;
+    }
+    const dec_len = std.base64.standard.Decoder.calcSizeForSlice(norm.items) catch return null;
     const buf = allocator.alloc(u8, dec_len) catch return null;
-    std.base64.standard.Decoder.decode(buf, raw) catch {
+    std.base64.standard.Decoder.decode(buf, norm.items) catch {
         allocator.free(buf);
         return null;
     };
     return buf;
+}
+
+fn ensureHashDefaultField(arena: std.mem.Allocator, obj: *std.json.ObjectMap, key: []const u8, default_val: []const u8) !void {
+    if (obj.get(key)) |v| {
+        switch (v) {
+            .string => |s| if (s.len > 0) return,
+            .null => {},
+            else => return,
+        }
+    }
+    const k_dup = try arena.dupe(u8, key);
+    const v_dup = try arena.dupe(u8, default_val);
+    try obj.put(k_dup, .{ .string = v_dup });
+}
+
+fn applyNodeDefaultFieldsForHash(arena: std.mem.Allocator, obj: *std.json.ObjectMap) !void {
+    const node_type = if (obj.get("type")) |v| (if (v == .string) v.string else "") else "";
+    try ensureHashDefaultField(arena, obj, "mode", "2");
+    if (std.mem.eql(u8, node_type, "0")) {
+        try ensureHashDefaultField(arena, obj, "ss_obfs", "0");
+    } else if (std.mem.eql(u8, node_type, "1")) {
+        try ensureHashDefaultField(arena, obj, "rss_protocol", "origin");
+        try ensureHashDefaultField(arena, obj, "rss_obfs", "plain");
+    } else if (std.mem.eql(u8, node_type, "3")) {
+        try ensureHashDefaultField(arena, obj, "v2ray_alterid", "0");
+        try ensureHashDefaultField(arena, obj, "v2ray_security", "auto");
+        try ensureHashDefaultField(arena, obj, "v2ray_network", "tcp");
+        try ensureHashDefaultField(arena, obj, "v2ray_headtype_tcp", "none");
+        try ensureHashDefaultField(arena, obj, "v2ray_headtype_kcp", "none");
+        try ensureHashDefaultField(arena, obj, "v2ray_headtype_quic", "none");
+        try ensureHashDefaultField(arena, obj, "v2ray_grpc_mode", "multi");
+        try ensureHashDefaultField(arena, obj, "v2ray_network_security", "none");
+    } else if (std.mem.eql(u8, node_type, "4")) {
+        try ensureHashDefaultField(arena, obj, "xray_alterid", "0");
+        try ensureHashDefaultField(arena, obj, "xray_encryption", "none");
+        try ensureHashDefaultField(arena, obj, "xray_network", "tcp");
+        try ensureHashDefaultField(arena, obj, "xray_headtype_tcp", "none");
+        try ensureHashDefaultField(arena, obj, "xray_headtype_kcp", "none");
+        try ensureHashDefaultField(arena, obj, "xray_headtype_quic", "none");
+        try ensureHashDefaultField(arena, obj, "xray_grpc_mode", "gun");
+        try ensureHashDefaultField(arena, obj, "xray_xhttp_mode", "auto");
+        try ensureHashDefaultField(arena, obj, "xray_network_security", "none");
+    } else if (std.mem.eql(u8, node_type, "6")) {
+        try ensureHashDefaultField(arena, obj, "naive_prot", "https");
+    } else if (std.mem.eql(u8, node_type, "8")) {
+        try ensureHashDefaultField(arena, obj, "hy2_obfs", "0");
+    } else if (std.mem.eql(u8, node_type, "9")) {
+        try ensureHashDefaultField(arena, obj, "anytls_ai", "0");
+    }
 }
 
 fn writeSortedJsonValue(writer: anytype, allocator: std.mem.Allocator, value: std.json.Value) !void {
@@ -8046,7 +8116,8 @@ fn canonicalizeNodeLineForHashAlloc(allocator: std.mem.Allocator, raw_line: []co
     };
     defer parsed.deinit();
     if (parsed.value != .object) return try allocator.dupe(u8, raw_line);
-    const obj = parsed.value.object;
+    var obj = &parsed.value.object;
+    try applyNodeDefaultFieldsForHash(parsed.arena.allocator(), obj);
 
     const b64_mode = if (obj.get("_b64_mode")) |v| (if (v == .string) v.string else "") else "";
     const source = if (obj.get("_source")) |v| (if (v == .string) v.string else "") else "";
@@ -8079,7 +8150,7 @@ fn canonicalizeNodeLineForHashAlloc(allocator: std.mem.Allocator, raw_line: []co
             defer if (decoded_owned) |d| allocator.free(d);
             var cur: []const u8 = val.string;
             if (legacy_b64 and isLegacyB64Field(k)) {
-                if (tryDecodeBase64StrictAlloc(allocator, cur)) |dec| {
+                if (tryDecodeBase64SmartAlloc(allocator, cur)) |dec| {
                     decoded_owned = dec;
                     cur = dec;
                 }
@@ -8272,7 +8343,7 @@ fn runNormalizeManual(allocator: std.mem.Allocator, options: Options) !void {
                 defer if (dec_owned) |d| allocator.free(d);
                 var cur: []const u8 = v.string;
                 if (isLegacyB64Field(k)) {
-                    if (tryDecodeBase64StrictAlloc(allocator, cur)) |dec| {
+                    if (tryDecodeBase64SmartAlloc(allocator, cur)) |dec| {
                         dec_owned = dec;
                         cur = dec;
                     }
@@ -8807,4 +8878,57 @@ test "P2-4: parseXdriveJsonDocumentsAlloc validates S3 XDRIVE doc and rejects in
     const bad_doc = "{\"remarks\":\"Bad\",\"outbound\":{\"protocol\":\"vmess\"}}";
     try std.testing.expectError(error.InvalidXdriveItem, parseXdriveJsonDocumentsAlloc(a, bad_doc, "", "7", null, null, true, err_buf.writer(a)));
     try std.testing.expect(std.mem.indexOf(u8, err_buf.items, "VLESS / XDRIVE") != null);
+}
+
+test "Clash YAML supports bare dash sequence items and JSON-style quoted flow-map keys" {
+    const a = std.testing.allocator;
+    const yaml =
+        \\proxies:
+        \\  - {"name":"HK-AnyTLS","type":"anytls","server":"hk.example.com","port":443,"password":"pw1","sni":"sni.example.com","alpn":["h2","http/1.1"],"skip-cert-verify":true}
+        \\  -
+        \\    name: 'TW-Trojan'
+        \\    type: trojan
+        \\    server: tw.example.com
+        \\    port: 443
+        \\    password: pw2
+        \\    sni: tw.example.com
+        \\  -
+        \\    name: 'JP-SS'
+        \\    type: ss
+        \\    server: jp.example.com
+        \\    port: 8388
+        \\    cipher: aes-256-gcm
+        \\    password: pw3
+        \\
+    ;
+    var res = try parseSubscription(a, yaml, .{ .command = .parse_uri_lines });
+    defer res.deinit(a);
+    try std.testing.expectEqual(@as(usize, 3), res.nodes.items.len);
+    try std.testing.expectEqualStrings("anytls", res.nodes.items[0].scheme);
+    try std.testing.expectEqualStrings("HK-AnyTLS", res.nodes.items[0].name);
+    try std.testing.expectEqualStrings("trojan", res.nodes.items[1].scheme);
+    try std.testing.expectEqualStrings("TW-Trojan", res.nodes.items[1].name);
+    try std.testing.expectEqualStrings("ss", res.nodes.items[2].scheme);
+    try std.testing.expectEqualStrings("JP-SS", res.nodes.items[2].name);
+}
+
+test "canonicalizeNodeLineForHashAlloc matches node-tool defaults and unpadded base64 password" {
+    const a = std.testing.allocator;
+    // VMess parsed cache (missing node-tool defaults) vs DBus stored node (with defaults)
+    const vm_cache = "{\"type\":\"3\",\"name\":\"VM1\",\"server\":\"1.2.3.4\",\"port\":\"443\",\"v2ray_network\":\"tcp\",\"mode\":\"7\"}";
+    const vm_local = "{\"_id\":\"10\",\"_b64_mode\":\"raw\",\"type\":\"3\",\"name\":\"VM1\",\"server\":\"1.2.3.4\",\"port\":\"443\",\"v2ray_alterid\":\"0\",\"v2ray_security\":\"auto\",\"v2ray_network\":\"tcp\",\"v2ray_headtype_tcp\":\"none\",\"v2ray_headtype_kcp\":\"none\",\"v2ray_headtype_quic\":\"none\",\"v2ray_grpc_mode\":\"multi\",\"v2ray_network_security\":\"none\",\"mode\":\"7\"}";
+    const c1 = try canonicalizeNodeLineForHashAlloc(a, vm_cache);
+    defer a.free(c1);
+    const c2 = try canonicalizeNodeLineForHashAlloc(a, vm_local);
+    defer a.free(c2);
+    try std.testing.expectEqualStrings(c1, c2);
+
+    // SSR parsed cache (unpadded 11-char base64 password for "12345678") vs DBus stored raw password
+    const ssr_cache = "{\"type\":\"1\",\"_source\":\"subscribe\",\"name\":\"SSR1\",\"server\":\"1.2.3.4\",\"port\":\"443\",\"password\":\"MTIzNDU2Nzg\"}";
+    const ssr_local = "{\"_id\":\"11\",\"_b64_mode\":\"raw\",\"_source\":\"subscribe\",\"type\":\"1\",\"name\":\"SSR1\",\"server\":\"1.2.3.4\",\"port\":\"443\",\"password\":\"12345678\",\"rss_protocol\":\"origin\",\"rss_obfs\":\"plain\",\"mode\":\"2\"}";
+    const s1 = try canonicalizeNodeLineForHashAlloc(a, ssr_cache);
+    defer a.free(s1);
+    const s2 = try canonicalizeNodeLineForHashAlloc(a, ssr_local);
+    defer a.free(s2);
+    try std.testing.expectEqualStrings(s1, s2);
 }

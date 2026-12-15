@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const app_version = "0.1.38";
+const app_version = "0.1.39";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -9,6 +9,8 @@ const Command = enum {
     parse_uri_lines,
     compare_fancyss,
     summary,
+    extract_dns,
+    filter_xray_retired,
     version,
 };
 
@@ -95,6 +97,10 @@ const Options = struct {
     hy2_cg_opt: ?[]const u8 = null,
     log_level: LogLevel = .none,
     log_output: ?[]const u8 = null,
+    dns_key: ?[]const u8 = null,
+    private_only: bool = false,
+    skip_output: ?[]const u8 = null,
+    warn_output: ?[]const u8 = null,
 };
 
 const anytls_option_specs = [_]struct { field: []const u8, name: []const u8, min: u32, max: u32 }{
@@ -452,6 +458,8 @@ fn run() !void {
         .parse_uri_lines => try runParseUriLines(allocator, options),
         .compare_fancyss => try runCompareFancyss(allocator, options),
         .summary => try runSummary(allocator, options),
+        .extract_dns => try runExtractDns(allocator, options),
+        .filter_xray_retired => try runFilterXrayRetired(allocator, options),
     }
 }
 
@@ -462,6 +470,8 @@ fn printUsage(writer: anytype) !void {
         "  sub-tool parse-uri-lines [--input path] [--output path] [--format normalized|fancyss] [--group name] [--source-tag tag] [--profile-id value] [--source-url-hash hash] [--airport-identity value] [--source-scope value] [--reuse-ids-from path] [--compare-with path] [--diff-output path] [--diff-summary-output path] [--summary-output path] [--exclude-pattern pattern] [--include-pattern pattern] [--keep-info-node 0|1] [--mode value] [--pkg-type full|lite] [--sub-ai 0|1] [--hy2-up value] [--hy2-dl value] [--hy2-tfo-switch value] [--hy2-cg-opt value] [--log-level none|summary|verbose] [--log-output path] [--include-raw]\n" ++
         "  sub-tool compare-fancyss --old path --new path [--output path]\n" ++
         "  sub-tool summary [--input path]\n" ++
+        "  sub-tool extract-dns [--input path] [--key nameserver|proxy-server-nameserver] [--private-only 0|1] [--output path]\n" ++
+        "  sub-tool filter-xray-retired [--input path] [--output path] [--skip-output path] [--warn-output path]\n" ++
         "  sub-tool version\n",
     );
 }
@@ -474,6 +484,8 @@ fn parseArgs(args: []const []const u8) !Options {
         if (std.mem.eql(u8, args[1], "parse-uri-lines")) break :blk Command.parse_uri_lines;
         if (std.mem.eql(u8, args[1], "compare-fancyss")) break :blk Command.compare_fancyss;
         if (std.mem.eql(u8, args[1], "summary")) break :blk Command.summary;
+        if (std.mem.eql(u8, args[1], "extract-dns")) break :blk Command.extract_dns;
+        if (std.mem.eql(u8, args[1], "filter-xray-retired")) break :blk Command.filter_xray_retired;
         if (std.mem.eql(u8, args[1], "version")) break :blk Command.version;
         if (std.mem.eql(u8, args[1], "-h") or std.mem.eql(u8, args[1], "--help")) return error.HelpRequested;
         return error.InvalidArguments;
@@ -609,6 +621,22 @@ fn parseArgs(args: []const []const u8) !Options {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             options.log_output = args[i];
+        } else if (std.mem.eql(u8, arg, "--key")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            options.dns_key = args[i];
+        } else if (std.mem.eql(u8, arg, "--private-only")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            options.private_only = parseBoolArg(args[i]);
+        } else if (std.mem.eql(u8, arg, "--skip-output")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            options.skip_output = args[i];
+        } else if (std.mem.eql(u8, arg, "--warn-output")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            options.warn_output = args[i];
         } else if (std.mem.eql(u8, arg, "--include-raw")) {
             options.include_raw = true;
         } else if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
@@ -6697,4 +6725,767 @@ test "percent-decode SIP022 SS2022 and Trojan URI passwords" {
     var n5 = try parseLine(a, "trojan://p%3Aa%2Fb%3Dc%40d%zz@t.example.com:443#TrojanPct", opts);
     defer n5.deinit(a);
     try std.testing.expectEqualStrings("p:a/b=c@d%zz", n5.password.?);
+}
+
+// ============================================================================
+// extract-dns: Clash YAML dns section extraction & private airport DNS filter
+// ============================================================================
+
+const well_known_public_dns_hosts = [_][]const u8{
+    "223.5.5.5",          "223.6.6.6",
+    "119.29.29.29",       "119.28.28.28",
+    "114.114.114.114",    "114.114.115.115",
+    "180.76.76.76",       "180.184.1.1",
+    "180.184.2.2",        "1.2.4.8",
+    "210.2.4.8",          "1.1.1.1",
+    "1.0.0.1",            "8.8.8.8",
+    "8.8.4.4",            "9.9.9.9",
+    "149.112.112.112",    "208.67.222.222",
+    "208.67.220.220",     "dns.alidns.com",
+    "alidns.com",         "doh.pub",
+    "dns.pub",            "dot.pub",
+    "sm2.doh.pub",        "dns.google",
+    "dns.google.com",     "cloudflare-dns.com",
+    "one.one.one.one",    "dns.cloudflare.com",
+    "dns.quad9.net",      "doh.360.cn",
+    "dns.opendns.com",    "dns.adguard.com",
+    "dns.adguard-dns.com", "dns.nextdns.io",
+};
+
+fn isWellKnownPublicDnsHost(host_lower: []const u8) bool {
+    for (well_known_public_dns_hosts) |h| {
+        if (std.mem.eql(u8, host_lower, h)) return true;
+    }
+    return false;
+}
+
+fn isBareIpv4WithOptionalPort(text: []const u8) bool {
+    var host = text;
+    if (std.mem.lastIndexOfScalar(u8, text, ':')) |colon| {
+        const port_str = text[colon + 1 ..];
+        if (port_str.len == 0) return false;
+        for (port_str) |ch| if (!std.ascii.isDigit(ch)) return false;
+        host = text[0..colon];
+    }
+    var parts: usize = 0;
+    var it = std.mem.splitScalar(u8, host, '.');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or seg.len > 3) return false;
+        for (seg) |ch| if (!std.ascii.isDigit(ch)) return false;
+        parts += 1;
+    }
+    return parts == 4;
+}
+
+fn filterPrivateAirportDnsUrl(raw_in: []const u8) ?[]const u8 {
+    var raw = std.mem.trim(u8, raw_in, " \t\r\n");
+    raw = std.mem.trim(u8, raw, "\"'");
+    if (raw.len == 0) return null;
+    for (raw) |ch| {
+        if (ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n') return null;
+    }
+    if (std.mem.indexOfScalar(u8, raw, '#')) |hash_idx| {
+        raw = raw[0..hash_idx];
+    }
+    if (raw.len == 0) return null;
+
+    if (std.ascii.eqlIgnoreCase(raw, "system")) return null;
+    if (std.ascii.startsWithIgnoreCase(raw, "dhcp://")) return null;
+    if (std.ascii.startsWithIgnoreCase(raw, "rcode://")) return null;
+
+    var def_port: u32 = 53;
+    var rest: []const u8 = raw;
+    if (std.ascii.startsWithIgnoreCase(raw, "https://")) {
+        def_port = 443;
+        rest = raw[8..];
+    } else if (std.ascii.startsWithIgnoreCase(raw, "quic://")) {
+        def_port = 853;
+        rest = raw[7..];
+    } else if (std.ascii.startsWithIgnoreCase(raw, "tls://")) {
+        def_port = 853;
+        rest = raw[6..];
+    } else if (std.ascii.startsWithIgnoreCase(raw, "tcp://")) {
+        def_port = 53;
+        rest = raw[6..];
+    } else if (std.ascii.startsWithIgnoreCase(raw, "udp://")) {
+        def_port = 53;
+        rest = raw[6..];
+    } else if (!isBareIpv4WithOptionalPort(raw)) {
+        return null;
+    }
+
+    var authority = rest;
+    var path: []const u8 = "";
+    if (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
+        authority = rest[0..slash];
+        path = rest[slash..];
+    }
+
+    var host = authority;
+    var port: u32 = def_port;
+    if (authority.len > 2 and authority[0] == '[') {
+        if (std.mem.indexOf(u8, authority, "]:")) |close_idx| {
+            const pstr = authority[close_idx + 2 ..];
+            if (std.fmt.parseInt(u32, pstr, 10)) |parsed_port| {
+                host = authority[1..close_idx];
+                port = parsed_port;
+            } else |_| {}
+        } else if (authority[authority.len - 1] == ']') {
+            host = authority[1 .. authority.len - 1];
+        }
+    } else if (std.mem.indexOfScalar(u8, authority, ':')) |colon| {
+        if (std.mem.indexOfScalar(u8, authority[colon + 1 ..], ':') == null) {
+            const pstr = authority[colon + 1 ..];
+            if (std.fmt.parseInt(u32, pstr, 10)) |parsed_port| {
+                host = authority[0..colon];
+                port = parsed_port;
+            } else |_| {}
+        }
+    }
+
+    var host_buf: [256]u8 = undefined;
+    const trimmed_host = std.mem.trimRight(u8, host, ".");
+    if (trimmed_host.len == 0 or trimmed_host.len > host_buf.len) return null;
+    for (trimmed_host, 0..) |ch, idx| {
+        host_buf[idx] = std.ascii.toLower(ch);
+    }
+    const host_low = host_buf[0..trimmed_host.len];
+
+    if (std.mem.eql(u8, host_low, "127.0.0.1") or std.mem.eql(u8, host_low, "localhost")) return null;
+
+    const is_pub = isWellKnownPublicDnsHost(host_low);
+    const has_custom_port = (port != def_port);
+    const has_token_path = (path.len > 0 and
+        !std.mem.eql(u8, path, "/") and
+        !std.mem.eql(u8, path, "/dns-query") and
+        !std.mem.eql(u8, path, "/resolve"));
+    if (is_pub and !has_custom_port and !has_token_path) return null;
+
+    return raw;
+}
+
+fn extractClashDnsUrlsAlloc(allocator: std.mem.Allocator, raw: []const u8, target_key: []const u8, private_only: bool) ![][]u8 {
+    var items = std.ArrayList([]u8){};
+    errdefer {
+        for (items.items) |v| allocator.free(v);
+        items.deinit(allocator);
+    }
+
+    const State = enum { none, dns, section };
+    var state: State = .none;
+    var dns_indent: usize = 0;
+    var sec_indent: usize = 0;
+
+    const addItem = struct {
+        fn call(alloc: std.mem.Allocator, list: *std.ArrayList([]u8), v_raw: []const u8, priv_only: bool) !void {
+            var v = std.mem.trim(u8, v_raw, " \t\r\n");
+            v = std.mem.trim(u8, v, "\"'");
+            if (v.len == 0) return;
+            const out_val = if (priv_only) (filterPrivateAirportDnsUrl(v) orelse return) else v;
+            for (list.items) |existing| {
+                if (std.mem.eql(u8, existing, out_val)) return;
+            }
+            try list.append(alloc, try alloc.dupe(u8, out_val));
+        }
+    }.call;
+
+    const cleaned = trimBom(raw);
+    var it = std.mem.splitScalar(u8, cleaned, '\n');
+    while (it.next()) |raw_line| {
+        const line = std.mem.trimRight(u8, raw_line, "\r");
+        const trimmed = std.mem.trim(u8, line, " \t");
+        if (trimmed.len == 0 or trimmed[0] == '#') continue;
+
+        var indent: usize = 0;
+        while (indent < line.len and line[indent] == ' ') : (indent += 1) {}
+
+        if (state == .none and std.mem.eql(u8, trimmed, "dns:")) {
+            state = .dns;
+            dns_indent = indent;
+            continue;
+        }
+        if (state == .dns and indent <= dns_indent and !std.mem.eql(u8, trimmed, "dns:")) {
+            state = .none;
+        }
+        if (state == .section and indent <= dns_indent) {
+            state = .none;
+        }
+        if (state == .none) continue;
+
+        if (state == .section) {
+            if (indent < sec_indent or (indent == sec_indent and trimmed[0] != '-')) {
+                state = .dns;
+            } else if (trimmed[0] == '-') {
+                const item = std.mem.trimLeft(u8, trimmed[1..], " \t");
+                try addItem(allocator, &items, item, private_only);
+                continue;
+            }
+        }
+
+        if (state == .dns) {
+            if (trimmed.len > target_key.len and std.mem.startsWith(u8, trimmed, target_key) and trimmed[target_key.len] == ':') {
+                var rest = std.mem.trim(u8, trimmed[target_key.len + 1 ..], " \t");
+                if (rest.len >= 2 and rest[0] == '[') {
+                    if (std.mem.lastIndexOfScalar(u8, rest, ']')) |close_idx| {
+                        const inside = rest[1..close_idx];
+                        var sit = std.mem.splitScalar(u8, inside, ',');
+                        while (sit.next()) |elem| {
+                            try addItem(allocator, &items, elem, private_only);
+                        }
+                        continue;
+                    }
+                }
+                if (rest.len > 0 and rest[0] == '#') rest = "";
+                if (rest.len == 0) {
+                    state = .section;
+                    sec_indent = indent;
+                    continue;
+                }
+            }
+        }
+    }
+
+    const SortCtx = struct {
+        fn lessThan(_: void, a: []u8, b: []u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    };
+    std.mem.sort([]u8, items.items, {}, SortCtx.lessThan);
+    return try items.toOwnedSlice(allocator);
+}
+
+fn runExtractDns(allocator: std.mem.Allocator, options: Options) !void {
+    const raw = try readInput(allocator, options.input);
+    defer allocator.free(raw);
+
+    const key = options.dns_key orelse "nameserver";
+    const urls = try extractClashDnsUrlsAlloc(allocator, raw, key, options.private_only);
+    defer {
+        for (urls) |u| allocator.free(u);
+        allocator.free(urls);
+    }
+
+    var out = std.ArrayList(u8){};
+    defer out.deinit(allocator);
+    for (urls) |u| {
+        try out.appendSlice(allocator, u);
+        try out.append(allocator, '\n');
+    }
+
+    if (options.output) |path| {
+        const f = try std.fs.cwd().createFile(path, .{ .truncate = true });
+        defer f.close();
+        try f.writeAll(out.items);
+    } else {
+        try std.fs.File.stdout().writeAll(out.items);
+    }
+}
+
+// ============================================================================
+// filter-xray-retired: Xray-core retired / insecure config checker on JSONL
+// ============================================================================
+
+fn jsonFieldToTextAlloc(allocator: std.mem.Allocator, obj: std.json.ObjectMap, key: []const u8) ![]u8 {
+    const val = obj.get(key) orelse return try allocator.dupe(u8, "");
+    return switch (val) {
+        .string => |s| try allocator.dupe(u8, s),
+        .integer => |n| try std.fmt.allocPrint(allocator, "{d}", .{n}),
+        .float => |f| try std.fmt.allocPrint(allocator, "{d}", .{f}),
+        .bool => |b| try allocator.dupe(u8, if (b) "true" else "false"),
+        .null => try allocator.dupe(u8, ""),
+        else => try allocator.dupe(u8, ""),
+    };
+}
+
+fn isPrivateIpv4Str(ip: []const u8) bool {
+    var octets: [4]u16 = undefined;
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, ip, '.');
+    while (it.next()) |seg| {
+        if (count >= 4 or seg.len == 0 or seg.len > 3) return false;
+        for (seg) |ch| if (!std.ascii.isDigit(ch)) return false;
+        const v = std.fmt.parseInt(u16, seg, 10) catch return false;
+        if (v > 255) return false;
+        octets[count] = v;
+        count += 1;
+    }
+    if (count != 4) return false;
+    return octets[0] == 127 or
+        octets[0] == 10 or
+        (octets[0] == 192 and octets[1] == 168) or
+        (octets[0] == 169 and octets[1] == 254) or
+        (octets[0] == 172 and octets[1] >= 16 and octets[1] <= 31);
+}
+
+fn isIpv4LiteralStr(ip: []const u8) bool {
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, ip, '.');
+    while (it.next()) |seg| {
+        if (count >= 4 or seg.len == 0) return false;
+        for (seg) |ch| if (!std.ascii.isDigit(ch)) return false;
+        count += 1;
+    }
+    return count == 4;
+}
+
+fn isPrivateIpv6Str(h: []const u8) bool {
+    if (std.mem.eql(u8, h, "::1")) return true;
+    // ^::0*1$
+    if (std.mem.startsWith(u8, h, "::") and h.len >= 3 and h[h.len - 1] == '1') {
+        var all_zero = true;
+        for (h[2 .. h.len - 1]) |ch| {
+            if (ch != '0') {
+                all_zero = false;
+                break;
+            }
+        }
+        if (all_zero) return true;
+    }
+    // ^(0+:){7}0*1$
+    {
+        var grp_cnt: usize = 0;
+        var ok = true;
+        var it = std.mem.splitScalar(u8, h, ':');
+        while (it.next()) |seg| {
+            if (grp_cnt < 7) {
+                if (seg.len == 0) {
+                    ok = false;
+                    break;
+                }
+                for (seg) |ch| if (ch != '0') {
+                    ok = false;
+                    break;
+                };
+            } else if (grp_cnt == 7) {
+                if (seg.len == 0 or seg[seg.len - 1] != '1') {
+                    ok = false;
+                    break;
+                }
+                for (seg[0 .. seg.len - 1]) |ch| if (ch != '0') {
+                    ok = false;
+                    break;
+                };
+            } else {
+                ok = false;
+                break;
+            }
+            grp_cnt += 1;
+        }
+        if (ok and grp_cnt == 8) return true;
+    }
+    // ^f[cd][0-9a-f]{2}: or ^fe[89ab][0-9a-f]:
+    if (h.len >= 5 and h[4] == ':') {
+        const hex2 = std.ascii.isHex(h[2]);
+        const hex3 = std.ascii.isHex(h[3]);
+        if (h[0] == 'f' and (h[1] == 'c' or h[1] == 'd') and hex2 and hex3) return true;
+        if (h[0] == 'f' and h[1] == 'e' and (h[2] == '8' or h[2] == '9' or h[2] == 'a' or h[2] == 'b') and hex3) return true;
+    }
+    return false;
+}
+
+fn isPrivateXrayHost(raw: []const u8) bool {
+    var trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len >= 2 and trimmed[0] == '[' and trimmed[trimmed.len - 1] == ']') {
+        trimmed = trimmed[1 .. trimmed.len - 1];
+    } else if (trimmed.len >= 1 and trimmed[0] == '[') {
+        trimmed = trimmed[1..];
+    } else if (trimmed.len >= 1 and trimmed[trimmed.len - 1] == ']') {
+        trimmed = trimmed[0 .. trimmed.len - 1];
+    }
+    if (std.mem.indexOfScalar(u8, trimmed, '%')) |pct| {
+        trimmed = trimmed[0..pct];
+    }
+    trimmed = std.mem.trimRight(u8, trimmed, ".");
+    if (trimmed.len == 0) return false;
+
+    var buf: [256]u8 = undefined;
+    if (trimmed.len > buf.len) return false;
+    for (trimmed, 0..) |ch, idx| buf[idx] = std.ascii.toLower(ch);
+    var h: []const u8 = buf[0..trimmed.len];
+
+    if (std.mem.startsWith(u8, h, "::ffff:") and isIpv4LiteralStr(h[7..])) {
+        h = h[7..];
+    }
+    if (isPrivateIpv4Str(h)) return true;
+    if (isIpv4LiteralStr(h)) return false;
+    if (std.mem.indexOfScalar(u8, h, ':') != null) {
+        return isPrivateIpv6Str(h);
+    }
+    if (std.mem.eql(u8, h, "localhost") or
+        std.mem.endsWith(u8, h, ".local") or
+        std.mem.endsWith(u8, h, ".lan") or
+        std.mem.endsWith(u8, h, ".home.arpa") or
+        std.mem.endsWith(u8, h, ".internal") or
+        std.mem.endsWith(u8, h, ".localhost"))
+    {
+        return true;
+    }
+    if (std.mem.indexOfScalar(u8, h, '.') == null) return true;
+    return false;
+}
+
+fn containsAllowInsecureTrue(text: []const u8) bool {
+    const needle = "\"allowInsecure\"";
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, text, pos, needle)) |idx| {
+        var i = idx + needle.len;
+        while (i < text.len and (text[i] == ' ' or text[i] == '\t' or text[i] == '\r' or text[i] == '\n')) : (i += 1) {}
+        if (i < text.len and text[i] == ':') {
+            i += 1;
+            while (i < text.len and (text[i] == ' ' or text[i] == '\t' or text[i] == '\r' or text[i] == '\n')) : (i += 1) {}
+            if (i + 4 <= text.len and std.mem.eql(u8, text[i .. i + 4], "true")) {
+                return true;
+            }
+        }
+        pos = idx + needle.len;
+    }
+    return false;
+}
+
+const RetiredCheckResult = struct {
+    hard_reason: ?[]u8 = null,
+    warn_reason: ?[]u8 = null,
+
+    fn deinit(self: *RetiredCheckResult, allocator: std.mem.Allocator) void {
+        if (self.hard_reason) |v| allocator.free(v);
+        if (self.warn_reason) |v| allocator.free(v);
+    }
+};
+
+fn checkXrayRetiredNodeAlloc(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !RetiredCheckResult {
+    const t = try jsonFieldToTextAlloc(allocator, obj, "type");
+    defer allocator.free(t);
+
+    const is_v2 = std.mem.eql(u8, t, "3");
+    const is_xray = std.mem.eql(u8, t, "4");
+    const is_trojan = std.mem.eql(u8, t, "5");
+    const is_hy2 = std.mem.eql(u8, t, "8");
+
+    if (is_trojan) {
+        const ai = try jsonFieldToTextAlloc(allocator, obj, "trojan_ai");
+        defer allocator.free(ai);
+        if (std.mem.eql(u8, ai, "1")) {
+            return .{ .warn_reason = try allocator.dupe(u8, "开启了已移除的跳过证书验证 (allowInsecure)。Xray-core 新版本已于 2026-06-01 彻底移除该不安全参数（此为 Xray-core 上游安全策略，并非 fancyss 插件故障）；请取消勾选“跳过证书验证 (AllowInsecure)”，升级服务端使用正规证书，或改用 pinnedPeerCertSha256 / verifyPeerCertByName") };
+        }
+        return .{};
+    }
+    if (is_hy2) {
+        const ai = try jsonFieldToTextAlloc(allocator, obj, "hy2_ai");
+        defer allocator.free(ai);
+        if (std.mem.eql(u8, ai, "1")) {
+            return .{ .warn_reason = try allocator.dupe(u8, "开启了已移除的允许不安全 (allowInsecure)。Xray-core 新版本已于 2026-06-01 彻底移除该不安全参数（此为 Xray-core 上游安全策略，并非 fancyss 插件故障）；请取消勾选“允许不安全”，升级服务端使用正规证书，或改用 pinnedPeerCertSha256 / verifyPeerCertByName") };
+        }
+        return .{};
+    }
+    if (!is_v2 and !is_xray) return .{};
+
+    const uj_key = if (is_xray) "xray_use_json" else "v2ray_use_json";
+    const json_key = if (is_xray) "xray_json" else "v2ray_json";
+    const net_key = if (is_xray) "xray_network" else "v2ray_network";
+    const sec_key = if (is_xray) "xray_network_security" else "v2ray_network_security";
+    const ai_key = if (is_xray) "xray_network_security_ai" else "v2ray_network_security_ai";
+    const kcph_key = if (is_xray) "xray_headtype_kcp" else "v2ray_headtype_kcp";
+    const kcps_key = if (is_xray) "xray_kcp_seed" else "v2ray_kcp_seed";
+
+    const uj = try jsonFieldToTextAlloc(allocator, obj, uj_key);
+    defer allocator.free(uj);
+
+    if (std.mem.eql(u8, uj, "1")) {
+        const jraw = try jsonFieldToTextAlloc(allocator, obj, json_key);
+        defer allocator.free(jraw);
+        if (jraw.len > 0) {
+            if (containsAllowInsecureTrue(jraw)) {
+                return .{ .hard_reason = try allocator.dupe(u8, "自定义 JSON 中包含 allowInsecure: true。Xray-core 新版本已于 2026-06-01 彻底移除该不安全参数（此为 Xray-core 上游安全策略，并非 fancyss 插件故障）；请升级服务端使用正规证书，或改用 pinnedPeerCertSha256 / verifyPeerCertByName") };
+            }
+            if (try maybeDecodeBase64Text(allocator, jraw)) |jdec| {
+                defer allocator.free(jdec);
+                if (containsAllowInsecureTrue(jdec)) {
+                    return .{ .hard_reason = try allocator.dupe(u8, "自定义 JSON 中包含 allowInsecure: true。Xray-core 新版本已于 2026-06-01 彻底移除该不安全参数（此为 Xray-core 上游安全策略，并非 fancyss 插件故障）；请升级服务端使用正规证书，或改用 pinnedPeerCertSha256 / verifyPeerCertByName") };
+                }
+            }
+        }
+        return .{};
+    }
+
+    const net_raw = try jsonFieldToTextAlloc(allocator, obj, net_key);
+    defer allocator.free(net_raw);
+    const net = try std.ascii.allocLowerString(allocator, net_raw);
+    defer allocator.free(net);
+
+    const sec_raw = try jsonFieldToTextAlloc(allocator, obj, sec_key);
+    defer allocator.free(sec_raw);
+    const sec = try std.ascii.allocLowerString(allocator, sec_raw);
+    defer allocator.free(sec);
+
+    const kcph_raw = try jsonFieldToTextAlloc(allocator, obj, kcph_key);
+    defer allocator.free(kcph_raw);
+    const kcph = try std.ascii.allocLowerString(allocator, kcph_raw);
+    defer allocator.free(kcph);
+
+    const kcps = try jsonFieldToTextAlloc(allocator, obj, kcps_key);
+    defer allocator.free(kcps);
+
+    if (std.mem.eql(u8, net, "h2") or std.mem.eql(u8, net, "h3") or std.mem.eql(u8, net, "http") or std.mem.eql(u8, net, "quic")) {
+        return .{ .hard_reason = try std.fmt.allocPrint(allocator, "使用了已移除的 {s} 传输协议（Xray-core 新版已移除该传输，并非 fancyss 插件故障；请升级服务端配置改用 XHTTP / WS / gRPC）", .{net}) };
+    }
+    if (std.mem.eql(u8, net, "kcp") and (kcps.len > 0 or (kcph.len > 0 and !std.mem.eql(u8, kcph, "none")))) {
+        return .{ .hard_reason = try allocator.dupe(u8, "使用了已弃用的 mKCP seed/header 伪装参数（Xray-core 新版已忽略旧参数，并非 fancyss 插件故障；需与服务端对齐 FinalMask）") };
+    }
+
+    if (is_xray) {
+        if (std.mem.eql(u8, sec, "xtls")) {
+            return .{ .hard_reason = try allocator.dupe(u8, "使用了已移除的旧版 XTLS 安全层（Xray-core 新版已移除旧 XTLS，并非 fancyss 插件故障；请升级服务端改用 TLS/REALITY + Vision）") };
+        }
+        const flow = try jsonFieldToTextAlloc(allocator, obj, "xray_flow");
+        defer allocator.free(flow);
+        if (flow.len > 0 and !std.mem.eql(u8, flow, "xtls-rprx-vision") and !std.mem.eql(u8, flow, "xtls-rprx-vision-udp443")) {
+            return .{ .hard_reason = try std.fmt.allocPrint(allocator, "使用了已移除的旧版 VLESS 流控 {s}（Xray-core 新版仅保留 Vision 流控，并非 fancyss 插件故障）", .{flow}) };
+        }
+
+        const xp_raw = try jsonFieldToTextAlloc(allocator, obj, "xray_prot");
+        defer allocator.free(xp_raw);
+        const xp = try std.ascii.allocLowerString(allocator, xp_raw);
+        defer allocator.free(xp);
+
+        const enc_raw = try jsonFieldToTextAlloc(allocator, obj, "xray_encryption");
+        defer allocator.free(enc_raw);
+        const enc = try std.ascii.allocLowerString(allocator, enc_raw);
+        defer allocator.free(enc);
+
+        const server = try jsonFieldToTextAlloc(allocator, obj, "server");
+        defer allocator.free(server);
+
+        if (!std.mem.eql(u8, net, "xdrive") and
+            !std.mem.eql(u8, xp, "socks") and !std.mem.eql(u8, xp, "socks5") and !std.mem.eql(u8, xp, "vmess") and
+            (sec.len == 0 or std.mem.eql(u8, sec, "none")) and
+            (enc.len == 0 or std.mem.eql(u8, enc, "none")) and
+            !isPrivateXrayHost(server))
+        {
+            return .{ .hard_reason = try allocator.dupe(u8, "公网明文 VLESS 未开启 TLS/REALITY 且未配置 VLESS 加密（Xray-core 新版仅允许内网/本地地址使用明文 VLESS，公网地址禁止无加密传输；此为 Xray-core 上游安全策略，并非 fancyss 插件故障，请开启 TLS/REALITY 或升级服务端配置）") };
+        }
+
+        if (std.mem.eql(u8, sec, "tls") and !std.mem.eql(u8, net, "xdrive") and
+            !std.mem.eql(u8, xp, "socks") and !std.mem.eql(u8, xp, "socks5"))
+        {
+            const ai = try jsonFieldToTextAlloc(allocator, obj, ai_key);
+            defer allocator.free(ai);
+            if (std.mem.eql(u8, ai, "1")) {
+                return .{ .warn_reason = try allocator.dupe(u8, "开启了已移除的跳过证书验证 (allowInsecure)。Xray-core 新版本已于 2026-06-01 彻底移除该不安全参数（此为 Xray-core 上游安全策略，并非 fancyss 插件故障）；请取消勾选“跳过证书验证 (AllowInsecure)”，升级服务端使用正规证书，或改用 pinnedPeerCertSha256 / verifyPeerCertByName") };
+            }
+        }
+    } else if (is_v2 and std.mem.eql(u8, sec, "tls")) {
+        const ai = try jsonFieldToTextAlloc(allocator, obj, ai_key);
+        defer allocator.free(ai);
+        if (std.mem.eql(u8, ai, "1")) {
+            return .{ .warn_reason = try allocator.dupe(u8, "开启了已移除的跳过证书验证 (allowInsecure)。Xray-core 新版本已于 2026-06-01 彻底移除该不安全参数（此为 Xray-core 上游安全策略，并非 fancyss 插件故障）；请取消勾选“跳过证书验证 (AllowInsecure)”，升级服务端使用正规证书，或改用 pinnedPeerCertSha256 / verifyPeerCertByName") };
+        }
+    }
+
+    return .{};
+}
+
+fn sanitizeTsvNameAlloc(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    var out = try allocator.alloc(u8, raw.len);
+    for (raw, 0..) |ch, idx| {
+        out[idx] = if (ch == '\r' or ch == '\n' or ch == '\t') ' ' else ch;
+    }
+    return out;
+}
+
+fn runFilterXrayRetired(allocator: std.mem.Allocator, options: Options) !void {
+    const raw = try readInput(allocator, options.input);
+    defer allocator.free(raw);
+
+    var kept_buf = std.ArrayList(u8){};
+    defer kept_buf.deinit(allocator);
+    var skip_buf = std.ArrayList(u8){};
+    defer skip_buf.deinit(allocator);
+    var warn_buf = std.ArrayList(u8){};
+    defer warn_buf.deinit(allocator);
+
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0) continue;
+
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch {
+            try kept_buf.appendSlice(allocator, line);
+            try kept_buf.append(allocator, '\n');
+            continue;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            try kept_buf.appendSlice(allocator, line);
+            try kept_buf.append(allocator, '\n');
+            continue;
+        }
+
+        const obj = parsed.value.object;
+        var res = try checkXrayRetiredNodeAlloc(allocator, obj);
+        defer res.deinit(allocator);
+
+        const nm_raw = blk: {
+            const n1 = try jsonFieldToTextAlloc(allocator, obj, "name");
+            if (n1.len > 0) break :blk n1;
+            allocator.free(n1);
+            const n2 = try jsonFieldToTextAlloc(allocator, obj, "_id");
+            if (n2.len > 0) break :blk n2;
+            allocator.free(n2);
+            break :blk try allocator.dupe(u8, "未命名节点");
+        };
+        defer allocator.free(nm_raw);
+        const nm = try sanitizeTsvNameAlloc(allocator, nm_raw);
+        defer allocator.free(nm);
+
+        if (res.hard_reason) |hr| {
+            try skip_buf.appendSlice(allocator, nm);
+            try skip_buf.append(allocator, '\t');
+            try skip_buf.appendSlice(allocator, hr);
+            try skip_buf.append(allocator, '\n');
+        } else {
+            if (res.warn_reason) |wr| {
+                try warn_buf.appendSlice(allocator, nm);
+                try warn_buf.append(allocator, '\t');
+                try warn_buf.appendSlice(allocator, wr);
+                try warn_buf.append(allocator, '\n');
+            }
+            try kept_buf.appendSlice(allocator, line);
+            try kept_buf.append(allocator, '\n');
+        }
+    }
+
+    if (options.output) |path| {
+        const f = try std.fs.cwd().createFile(path, .{ .truncate = true });
+        defer f.close();
+        try f.writeAll(kept_buf.items);
+    } else {
+        try std.fs.File.stdout().writeAll(kept_buf.items);
+    }
+    if (options.skip_output) |path| {
+        const f = try std.fs.cwd().createFile(path, .{ .truncate = true });
+        defer f.close();
+        try f.writeAll(skip_buf.items);
+    }
+    if (options.warn_output) |path| {
+        const f = try std.fs.cwd().createFile(path, .{ .truncate = true });
+        defer f.close();
+        try f.writeAll(warn_buf.items);
+    }
+}
+
+test "extract-dns parses nameserver and private proxy-server-nameserver" {
+    const a = std.testing.allocator;
+    const yaml =
+        \\port: 7890
+        \\dns:
+        \\  enable: true
+        \\  nameserver:
+        \\    - https://dns.alidns.com/dns-query
+        \\    - 223.5.5.5
+        \\  proxy-server-nameserver:
+        \\    - 223.5.5.5
+        \\    - 119.29.29.29#DIRECT
+        \\    - system
+        \\    - dhcp://eth0
+        \\    - 127.0.0.1:5353
+        \\    - https://dns.alidns.com/dns-query
+        \\    - https://dns.alidns.com:8443/dns-query
+        \\    - https://dns.alidns.com/custom-token
+        \\    - https://priv.airport-dns.net/dns-query#DIRECT
+        \\    - 10.10.0.53:5353
+        \\proxies:
+        \\  - {name: A, type: ss, server: 1.2.3.4, port: 443, cipher: aes-256-gcm, password: p}
+    ;
+
+    const ns = try extractClashDnsUrlsAlloc(a, yaml, "nameserver", false);
+    defer {
+        for (ns) |u| a.free(u);
+        a.free(ns);
+    }
+    try std.testing.expectEqual(@as(usize, 2), ns.len);
+    try std.testing.expectEqualStrings("223.5.5.5", ns[0]);
+    try std.testing.expectEqualStrings("https://dns.alidns.com/dns-query", ns[1]);
+
+    const pns = try extractClashDnsUrlsAlloc(a, yaml, "proxy-server-nameserver", true);
+    defer {
+        for (pns) |u| a.free(u);
+        a.free(pns);
+    }
+    try std.testing.expectEqual(@as(usize, 4), pns.len);
+    try std.testing.expectEqualStrings("10.10.0.53:5353", pns[0]);
+    try std.testing.expectEqualStrings("https://dns.alidns.com/custom-token", pns[1]);
+    try std.testing.expectEqualStrings("https://dns.alidns.com:8443/dns-query", pns[2]);
+    try std.testing.expectEqualStrings("https://priv.airport-dns.net/dns-query", pns[3]);
+
+    // Inline flow list syntax
+    const yaml_inline = "dns:\n  proxy-server-nameserver: [8.8.8.8, 'tls://custom.ns.example:853', \"10.2.3.4\"]\n";
+    const pns2 = try extractClashDnsUrlsAlloc(a, yaml_inline, "proxy-server-nameserver", true);
+    defer {
+        for (pns2) |u| a.free(u);
+        a.free(pns2);
+    }
+    try std.testing.expectEqual(@as(usize, 2), pns2.len);
+    try std.testing.expectEqualStrings("10.2.3.4", pns2[0]);
+    try std.testing.expectEqualStrings("tls://custom.ns.example:853", pns2[1]);
+}
+
+test "filter-xray-retired matches retired, private vless, and allowInsecure rules" {
+    const a = std.testing.allocator;
+
+    // 1. Public plaintext VLESS -> hard retired
+    {
+        var p = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"4\",\"xray_prot\":\"vless\",\"server\":\"1.2.3.4\",\"xray_network\":\"tcp\",\"xray_network_security\":\"none\",\"xray_encryption\":\"none\"}", .{});
+        defer p.deinit();
+        var r = try checkXrayRetiredNodeAlloc(a, p.value.object);
+        defer r.deinit(a);
+        try std.testing.expect(r.hard_reason != null);
+    }
+    // 2. Private/LAN plaintext VLESS -> allowed
+    {
+        var p = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"4\",\"xray_prot\":\"vless\",\"server\":\"192.168.1.10\",\"xray_network\":\"tcp\",\"xray_network_security\":\"none\",\"xray_encryption\":\"none\"}", .{});
+        defer p.deinit();
+        var r = try checkXrayRetiredNodeAlloc(a, p.value.object);
+        defer r.deinit(a);
+        try std.testing.expect(r.hard_reason == null and r.warn_reason == null);
+    }
+    // 3. Trojan allowInsecure=1 -> warn (keep)
+    {
+        var p = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"5\",\"trojan_ai\":\"1\"}", .{});
+        defer p.deinit();
+        var r = try checkXrayRetiredNodeAlloc(a, p.value.object);
+        defer r.deinit(a);
+        try std.testing.expect(r.hard_reason == null and r.warn_reason != null);
+    }
+    // 4. Hy2 allowInsecure=1 -> warn (keep)
+    {
+        var p = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"8\",\"hy2_ai\":\"1\"}", .{});
+        defer p.deinit();
+        var r = try checkXrayRetiredNodeAlloc(a, p.value.object);
+        defer r.deinit(a);
+        try std.testing.expect(r.hard_reason == null and r.warn_reason != null);
+    }
+    // 5. Retired h2 transport -> hard retired
+    {
+        var p = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"4\",\"xray_prot\":\"vless\",\"server\":\"1.2.3.4\",\"xray_network\":\"h2\",\"xray_network_security\":\"tls\"}", .{});
+        defer p.deinit();
+        var r = try checkXrayRetiredNodeAlloc(a, p.value.object);
+        defer r.deinit(a);
+        try std.testing.expect(r.hard_reason != null);
+    }
+    // 6. Custom JSON with allowInsecure: true (raw & base64) -> hard retired
+    {
+        var p = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"4\",\"xray_use_json\":\"1\",\"xray_json\":\"{\\\"allowInsecure\\\": true}\"}", .{});
+        defer p.deinit();
+        var r = try checkXrayRetiredNodeAlloc(a, p.value.object);
+        defer r.deinit(a);
+        try std.testing.expect(r.hard_reason != null);
+    }
+    // 7. VLESS with TLS + allowInsecure=1 -> warn (keep)
+    {
+        var p = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"4\",\"xray_prot\":\"vless\",\"server\":\"1.2.3.4\",\"xray_network\":\"ws\",\"xray_network_security\":\"tls\",\"xray_network_security_ai\":\"1\"}", .{});
+        defer p.deinit();
+        var r = try checkXrayRetiredNodeAlloc(a, p.value.object);
+        defer r.deinit(a);
+        try std.testing.expect(r.hard_reason == null and r.warn_reason != null);
+    }
 }

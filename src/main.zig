@@ -4,7 +4,7 @@ const c_regex = @cImport({
     @cInclude("regex.h");
 });
 
-const app_version = "0.1.42";
+const app_version = "0.1.43";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -110,6 +110,7 @@ const Options = struct {
     mode: ?[]const u8 = null,
     pkg_type: ?[]const u8 = null,
     sub_ai_force: bool = false,
+    force_secure: bool = false,
     hy2_up: ?[]const u8 = null,
     hy2_dl: ?[]const u8 = null,
     hy2_tfo_switch: ?[]const u8 = null,
@@ -492,7 +493,7 @@ fn printUsage(writer: anytype) !void {
     try writer.writeAll(
         "Usage:\n" ++
         "  sub-tool inspect [--input path]\n" ++
-        "  sub-tool parse-uri-lines [--input path] [--output path] [--format normalized|fancyss] [--group name] [--source-tag tag] [--profile-id value] [--source-url-hash hash] [--airport-identity value] [--source-scope value] [--reuse-ids-from path] [--compare-with path] [--diff-output path] [--diff-summary-output path] [--diff-format tsv|log] [--summary-output path] [--shell-summary-output path] [--node-log-output path] [--exclude-pattern pattern] [--include-pattern pattern] [--keep-info-node 0|1] [--mode value] [--pkg-type full|lite] [--sub-ai 0|1] [--hy2-up value] [--hy2-dl value] [--hy2-tfo-switch value] [--hy2-cg-opt value] [--log-level none|summary|verbose] [--log-output path] [--include-raw]\n" ++
+        "  sub-tool parse-uri-lines [--input path] [--output path] [--format normalized|fancyss] [--group name] [--source-tag tag] [--profile-id value] [--source-url-hash hash] [--airport-identity value] [--source-scope value] [--reuse-ids-from path] [--compare-with path] [--diff-output path] [--diff-summary-output path] [--diff-format tsv|log] [--summary-output path] [--shell-summary-output path] [--node-log-output path] [--exclude-pattern pattern] [--include-pattern pattern] [--keep-info-node 0|1] [--mode value] [--pkg-type full|lite] [--sub-ai 0|1] [--force-secure 0|1] [--hy2-up value] [--hy2-dl value] [--hy2-tfo-switch value] [--hy2-cg-opt value] [--log-level none|summary|verbose] [--log-output path] [--include-raw]\n" ++
         "  sub-tool compare-fancyss --old path --new path [--output path] [--diff-summary-output path] [--diff-format tsv|log]\n" ++
         "  sub-tool summary [--input path]\n" ++
         "  sub-tool extract-dns [--input path] [--key nameserver|proxy-server-nameserver] [--private-only 0|1] [--output path]\n" ++
@@ -652,6 +653,10 @@ fn parseArgs(args: []const []const u8) !Options {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             options.sub_ai_force = parseBoolArg(args[i]);
+        } else if (std.mem.eql(u8, arg, "--force-secure")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            options.force_secure = parseBoolArg(args[i]);
         } else if (std.mem.eql(u8, arg, "--hy2-up")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -2552,6 +2557,7 @@ fn isAsciiDigits(value: []const u8) bool {
 }
 
 fn effectiveAllowInsecure(node: NormalizedNode, options: Options) bool {
+    if (options.force_secure) return false;
     if (std.mem.eql(u8, node.scheme, "anytls") or std.mem.eql(u8, node.scheme, "tuic")) {
         return options.sub_ai_force or (node.allow_insecure orelse false);
     }
@@ -2726,7 +2732,13 @@ fn buildTuicJsonBase64Alloc(allocator: std.mem.Allocator, node: NormalizedNode, 
     try jsonFieldMaybeString(writer, &first, "udp_relay_mode", node.udp_relay_mode);
     try jsonFieldOptionalBool(writer, &first, "disable_sni", node.disable_sni);
     try jsonFieldOptionalBool(writer, &first, "zero_rtt_handshake", node.zero_rtt_handshake);
-    try jsonFieldOptionalBool(writer, &first, "skip_cert_verify", if (options.sub_ai_force) true else node.allow_insecure);
+    const tuic_skip_cert_verify: ?bool = if (options.force_secure)
+        false
+    else if (options.sub_ai_force)
+        true
+    else
+        node.allow_insecure;
+    try jsonFieldOptionalBool(writer, &first, "skip_cert_verify", tuic_skip_cert_verify);
     try writer.writeAll("}}");
 
     return try base64EncodeAlloc(allocator, out.items);
@@ -8931,4 +8943,54 @@ test "canonicalizeNodeLineForHashAlloc matches node-tool defaults and unpadded b
     const s2 = try canonicalizeNodeLineForHashAlloc(a, ssr_local);
     defer a.free(s2);
     try std.testing.expectEqualStrings(s1, s2);
+}
+
+test "force_secure overrides allowInsecure to false across all protocols and wins over sub_ai_force" {
+    const a = std.testing.allocator;
+    const input =
+        \\trojan://pw1@t.example.com:443?allowInsecure=1&sni=t.example.com#TrojanAI
+        \\hy2://pw2@h.example.com:443?insecure=1&sni=h.example.com#Hy2AI
+        \\vless://11111111-1111-1111-1111-111111111111@v.example.com:443?security=tls&allowInsecure=1&sni=v.example.com#VlessAI
+        \\anytls://pw3@a.example.com:443?insecure=1&sni=a.example.com#AnytlsAI
+        \\tuic://11111111-1111-1111-1111-111111111111:pw4@u.example.com:443?allow_insecure=1&sni=u.example.com#TuicAI
+        \\
+    ;
+    var res = try parseSubscription(a, input, .{
+        .command = .parse_uri_lines,
+        .format = .fancyss,
+        .mode = "7",
+        .pkg_type = "full",
+        .sub_ai_force = true,
+        .force_secure = true,
+    });
+    defer res.deinit(a);
+    try std.testing.expectEqual(@as(usize, 5), res.nodes.items.len);
+
+    const opts = Options{
+        .command = .parse_uri_lines,
+        .format = .fancyss,
+        .mode = "7",
+        .pkg_type = "full",
+        .sub_ai_force = true,
+        .force_secure = true,
+    };
+    for (res.nodes.items) |node| {
+        const line = (try buildFancyssNodeJsonAlloc(a, node, opts)).?;
+        defer a.free(line);
+        try std.testing.expect(std.mem.indexOf(u8, line, "\"trojan_ai\":\"1\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, line, "\"hy2_ai\":\"1\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, line, "\"xray_network_security_ai\":\"1\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, line, "\"anytls_ai\":\"1\"") == null);
+        if (std.mem.eql(u8, node.scheme, "tuic")) {
+            var parsed = try std.json.parseFromSlice(std.json.Value, a, line, .{});
+            defer parsed.deinit();
+            const b64 = parsed.value.object.get("tuic_json").?.string;
+            const decoded = try decodeBase64SmartAlloc(a, b64);
+            defer a.free(decoded);
+            var tjson = try std.json.parseFromSlice(std.json.Value, a, decoded, .{});
+            defer tjson.deinit();
+            const relay = tjson.value.object.get("relay").?.object;
+            try std.testing.expectEqual(false, relay.get("skip_cert_verify").?.bool);
+        }
+    }
 }

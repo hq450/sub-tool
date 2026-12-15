@@ -1,7 +1,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const c_regex = @cImport({
+    @cInclude("regex.h");
+});
 
-const app_version = "0.1.40";
+const app_version = "0.1.41";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -15,6 +18,8 @@ const Command = enum {
     hash_nodes,
     compare_files,
     normalize_manual,
+    jsonl_meta,
+    parse_xdrive,
     version,
 };
 
@@ -87,6 +92,9 @@ const Options = struct {
     diff_format: DiffFormat = .tsv,
     summary_output: ?[]const u8 = null,
     shell_summary_output: ?[]const u8 = null,
+    node_log_output: ?[]const u8 = null,
+    meta_action: ?[]const u8 = null,
+    group_hash: ?[]const u8 = null,
     exclude_pattern: ?[]const u8 = null,
     include_pattern: ?[]const u8 = null,
     group: ?[]const u8 = null,
@@ -475,6 +483,8 @@ fn run() !void {
         .hash_nodes => try runHashNodes(allocator, options),
         .compare_files => try runCompareFiles(allocator, options),
         .normalize_manual => try runNormalizeManual(allocator, options),
+        .jsonl_meta => try runJsonlMeta(allocator, options),
+        .parse_xdrive => try runParseXdrive(allocator, options),
     }
 }
 
@@ -482,7 +492,7 @@ fn printUsage(writer: anytype) !void {
     try writer.writeAll(
         "Usage:\n" ++
         "  sub-tool inspect [--input path]\n" ++
-        "  sub-tool parse-uri-lines [--input path] [--output path] [--format normalized|fancyss] [--group name] [--source-tag tag] [--profile-id value] [--source-url-hash hash] [--airport-identity value] [--source-scope value] [--reuse-ids-from path] [--compare-with path] [--diff-output path] [--diff-summary-output path] [--diff-format tsv|log] [--summary-output path] [--shell-summary-output path] [--exclude-pattern pattern] [--include-pattern pattern] [--keep-info-node 0|1] [--mode value] [--pkg-type full|lite] [--sub-ai 0|1] [--hy2-up value] [--hy2-dl value] [--hy2-tfo-switch value] [--hy2-cg-opt value] [--log-level none|summary|verbose] [--log-output path] [--include-raw]\n" ++
+        "  sub-tool parse-uri-lines [--input path] [--output path] [--format normalized|fancyss] [--group name] [--source-tag tag] [--profile-id value] [--source-url-hash hash] [--airport-identity value] [--source-scope value] [--reuse-ids-from path] [--compare-with path] [--diff-output path] [--diff-summary-output path] [--diff-format tsv|log] [--summary-output path] [--shell-summary-output path] [--node-log-output path] [--exclude-pattern pattern] [--include-pattern pattern] [--keep-info-node 0|1] [--mode value] [--pkg-type full|lite] [--sub-ai 0|1] [--hy2-up value] [--hy2-dl value] [--hy2-tfo-switch value] [--hy2-cg-opt value] [--log-level none|summary|verbose] [--log-output path] [--include-raw]\n" ++
         "  sub-tool compare-fancyss --old path --new path [--output path] [--diff-summary-output path] [--diff-format tsv|log]\n" ++
         "  sub-tool summary [--input path]\n" ++
         "  sub-tool extract-dns [--input path] [--key nameserver|proxy-server-nameserver] [--private-only 0|1] [--output path]\n" ++
@@ -491,6 +501,8 @@ fn printUsage(writer: anytype) !void {
         "  sub-tool hash-nodes [--input path] [--mode canonical|sorted|identity]\n" ++
         "  sub-tool compare-files --old path --new path\n" ++
         "  sub-tool normalize-manual [--input path] [--output path]\n" ++
+        "  sub-tool jsonl-meta --input path --action groups|first-meta|rewrite-group|strip-cache [--group-hash value] [--output path]\n" ++
+        "  sub-tool parse-xdrive --input path --output path [--group value] [--mode value] [--exclude-pattern pattern] [--include-pattern pattern] [--keep-info-node 0|1]\n" ++
         "  sub-tool version\n",
     );
 }
@@ -509,6 +521,8 @@ fn parseArgs(args: []const []const u8) !Options {
         if (std.mem.eql(u8, args[1], "hash-nodes")) break :blk Command.hash_nodes;
         if (std.mem.eql(u8, args[1], "compare-files")) break :blk Command.compare_files;
         if (std.mem.eql(u8, args[1], "normalize-manual")) break :blk Command.normalize_manual;
+        if (std.mem.eql(u8, args[1], "jsonl-meta")) break :blk Command.jsonl_meta;
+        if (std.mem.eql(u8, args[1], "parse-xdrive")) break :blk Command.parse_xdrive;
         if (std.mem.eql(u8, args[1], "version")) break :blk Command.version;
         if (std.mem.eql(u8, args[1], "-h") or std.mem.eql(u8, args[1], "--help")) return error.HelpRequested;
         return error.InvalidArguments;
@@ -564,6 +578,18 @@ fn parseArgs(args: []const []const u8) !Options {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             options.shell_summary_output = args[i];
+        } else if (std.mem.eql(u8, arg, "--node-log-output")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            options.node_log_output = args[i];
+        } else if (std.mem.eql(u8, arg, "--action")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            options.meta_action = args[i];
+        } else if (std.mem.eql(u8, arg, "--group-hash")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            options.group_hash = args[i];
         } else if (std.mem.eql(u8, arg, "--exclude-pattern")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -721,6 +747,10 @@ fn runInspect(allocator: std.mem.Allocator, options: Options) !void {
     if (redirect_url) |value| {
         try stdout.writeAll(",\"redirect_url\":");
         try writeJsonString(stdout, value);
+    }
+    if (info.kind == .json or info.kind == .json_error) {
+        const has_ob = detectJsonHasOutbound(allocator, info.content);
+        try stdout.print(",\"has_outbound\":{s}", .{if (has_ob) "true" else "false"});
     }
     try stdout.writeAll("}\n");
 }
@@ -887,7 +917,10 @@ fn runParseUriLines(allocator: std.mem.Allocator, options: Options) !void {
                 try writeFancyssParseSummaryFile(allocator, summary_path, result, rendered_nodes.items);
             }
             if (options.shell_summary_output) |shell_summary_path| {
-                try writeFancyssShellSummaryFile(allocator, shell_summary_path, result, rendered_nodes.items, options.pkg_type orelse "full");
+                try writeFancyssShellSummaryFile(allocator, shell_summary_path, raw, result, rendered_nodes.items, options.pkg_type orelse "full");
+            }
+            if (options.node_log_output) |node_log_path| {
+                try writeFancyssNodeLogFile(node_log_path, rendered_nodes.items);
             }
         },
     }
@@ -1268,23 +1301,98 @@ fn parseCompareNodeAlloc(allocator: std.mem.Allocator, line: []const u8, keep_ra
     };
 }
 
+const CompiledKeywordToken = struct {
+    text: []u8,
+    regex_buf: ?[]align(16) u8 = null,
+
+    fn deinit(self: *CompiledKeywordToken, allocator: std.mem.Allocator) void {
+        if (self.regex_buf) |buf| {
+            const re_ptr: *c_regex.regex_t = @ptrCast(buf.ptr);
+            c_regex.regfree(re_ptr);
+            allocator.free(buf);
+        }
+        allocator.free(self.text);
+    }
+};
+
+fn hasRegexMeta(token: []const u8) bool {
+    for (token) |c| {
+        switch (c) {
+            '[', ']', '(', ')', '{', '}', '*', '+', '?', '^', '$', '\\', '.' => return true,
+            else => {},
+        }
+    }
+    return false;
+}
+
 const KeywordFilter = struct {
-    tokens: std.ArrayList([]u8),
+    tokens: std.ArrayList(CompiledKeywordToken),
 
     fn init(allocator: std.mem.Allocator, pattern: ?[]const u8) !KeywordFilter {
-        var filter = KeywordFilter{ .tokens = std.ArrayList([]u8){} };
+        var filter = KeywordFilter{ .tokens = std.ArrayList(CompiledKeywordToken){} };
+        errdefer filter.deinit(allocator);
         if (pattern) |value| {
-            var parts = std.mem.splitScalar(u8, value, '|');
-            while (parts.next()) |part| {
-                if (part.len == 0) continue;
-                try filter.tokens.append(allocator, try allocator.dupe(u8, part));
+            var start: usize = 0;
+            var paren_depth: usize = 0;
+            var brace_depth: usize = 0;
+            var in_class = false;
+            var escaped = false;
+            var i: usize = 0;
+            while (i <= value.len) : (i += 1) {
+                var is_split = (i == value.len);
+                if (!is_split) {
+                    const ch = value[i];
+                    if (escaped) {
+                        escaped = false;
+                    } else if (ch == '\\') {
+                        escaped = true;
+                    } else if (in_class) {
+                        if (ch == ']') in_class = false;
+                    } else if (ch == '[') {
+                        in_class = true;
+                    } else if (ch == '(') {
+                        paren_depth += 1;
+                    } else if (ch == ')' and paren_depth > 0) {
+                        paren_depth -= 1;
+                    } else if (ch == '{') {
+                        brace_depth += 1;
+                    } else if (ch == '}' and brace_depth > 0) {
+                        brace_depth -= 1;
+                    } else if ((ch == '|' or ch == ',') and paren_depth == 0 and brace_depth == 0) {
+                        is_split = true;
+                    }
+                }
+                if (is_split) {
+                    const part = std.mem.trim(u8, value[start..i], " \t\r\n");
+                    if (part.len > 0) {
+                        var item = CompiledKeywordToken{
+                            .text = try allocator.dupe(u8, part),
+                            .regex_buf = null,
+                        };
+                        if (hasRegexMeta(part)) {
+                            const c_pat = try allocator.dupeZ(u8, part);
+                            defer allocator.free(c_pat);
+                            const buf = try allocator.alignedAlloc(u8, .@"16", 256);
+                            @memset(buf, 0);
+                            const re_ptr: *c_regex.regex_t = @ptrCast(buf.ptr);
+                            const flags: c_int = c_regex.REG_EXTENDED | c_regex.REG_ICASE | c_regex.REG_NOSUB;
+                            if (c_regex.regcomp(re_ptr, c_pat.ptr, flags) == 0) {
+                                item.regex_buf = buf;
+                            } else {
+                                allocator.free(buf);
+                            }
+                        }
+                        try filter.tokens.append(allocator, item);
+                    }
+                    start = i + 1;
+                }
             }
         }
         return filter;
     }
 
     fn deinit(self: *KeywordFilter, allocator: std.mem.Allocator) void {
-        for (self.tokens.items) |token| allocator.free(token);
+        for (self.tokens.items) |*token| token.deinit(allocator);
         self.tokens.deinit(allocator);
     }
 
@@ -1294,8 +1402,31 @@ const KeywordFilter = struct {
 
     fn matches(self: *const KeywordFilter, text: []const u8) bool {
         if (self.tokens.items.len == 0) return false;
-        for (self.tokens.items) |token| {
-            if (keywordTokenMatches(text, token)) return true;
+        var text_z_stack: [2048]u8 = undefined;
+        var text_z_heap: ?[:0]u8 = null;
+        defer if (text_z_heap) |buf| std.heap.c_allocator.free(buf);
+        var text_z_ptr: ?[*:0]const u8 = null;
+
+        for (self.tokens.items) |*token| {
+            if (token.regex_buf) |buf| {
+                if (text_z_ptr == null) {
+                    if (text.len < text_z_stack.len) {
+                        @memcpy(text_z_stack[0..text.len], text);
+                        text_z_stack[text.len] = 0;
+                        text_z_ptr = @ptrCast(&text_z_stack[0]);
+                    } else {
+                        if (std.heap.c_allocator.dupeZ(u8, text)) |heap_z| {
+                            text_z_heap = heap_z;
+                            text_z_ptr = heap_z.ptr;
+                        } else |_| {}
+                    }
+                }
+                if (text_z_ptr) |ptr| {
+                    const re_ptr: *const c_regex.regex_t = @ptrCast(buf.ptr);
+                    if (c_regex.regexec(re_ptr, ptr, 0, null, 0) == 0) return true;
+                }
+            }
+            if (keywordTokenMatches(text, token.text)) return true;
         }
         return false;
     }
@@ -1404,8 +1535,8 @@ fn shouldKeepRenderedNode(allocator: std.mem.Allocator, node: CompareNode, exclu
     if (!exclude_filter.enabled() and !include_filter.enabled()) return true;
     const haystack = try std.fmt.allocPrint(allocator, "{s} {s}", .{ node.name, node.server });
     defer allocator.free(haystack);
-    const exclude_hit = exclude_filter.matches(haystack);
-    const include_hit = include_filter.matches(haystack);
+    const exclude_hit = exclude_filter.matches(node.name) or exclude_filter.matches(node.server) or exclude_filter.matches(haystack);
+    const include_hit = include_filter.matches(node.name) or include_filter.matches(node.server) or include_filter.matches(haystack);
     if (exclude_filter.enabled() and include_filter.enabled()) return !exclude_hit and include_hit;
     if (exclude_filter.enabled()) return !exclude_hit;
     return include_hit;
@@ -7644,9 +7775,41 @@ fn writeCompareDiffWithFormat(writer: anytype, allocator: std.mem.Allocator, old
     return summary;
 }
 
+fn isKnownOrIgnoredSchemeLower(scheme_lc: []const u8) bool {
+    const known = [_][]const u8{
+        "ss", "ssr", "vmess", "vless", "trojan", "hysteria2", "hy2",
+        "tuic", "naive+https", "naive+quic", "anytls", "socks5", "socks",
+        "http", "https",
+    };
+    for (known) |k| {
+        if (std.mem.eql(u8, scheme_lc, k)) return true;
+    }
+    return false;
+}
+
+fn isValidSchemeName(s: []const u8) bool {
+    if (s.len == 0 or !std.ascii.isAlphabetic(s[0])) return false;
+    for (s[1..]) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '+' and c != '.' and c != '-') return false;
+    }
+    return true;
+}
+
+fn writeFancyssNodeLogFile(path: []const u8, rendered_nodes: []const CompareNode) !void {
+    var file = try std.fs.cwd().createFile(path, .{ .truncate = true });
+    defer file.close();
+    const w = file.deprecatedWriter();
+    for (rendered_nodes) |node| {
+        if (node.name.len == 0) continue;
+        const prefix = fancyssTypePrefix(node.type_id, node.xray_prot);
+        try w.print("{s}{s}\n", .{ prefix, node.name });
+    }
+}
+
 fn writeFancyssShellSummaryFile(
     allocator: std.mem.Allocator,
     path: []const u8,
+    raw_input: []const u8,
     result: ParseResult,
     rendered_nodes: []const CompareNode,
     pkg_type: []const u8,
@@ -7704,6 +7867,51 @@ fn writeFancyssShellSummaryFile(
         kept_counts.get("anytls") orelse 0,
         kept_counts.get("socks5") orelse 0,
     });
+
+    // Lines 3+: unsupported URI scheme counts (matching sub_log_unsupported_scheme_summary)
+    if (result.kind != .clash_yaml and result.kind != .json) {
+        const info = detectContentInfo(allocator, raw_input) catch null;
+        defer if (info) |ci| {
+            if (ci.content.ptr != raw_input.ptr) allocator.free(ci.content);
+        };
+        const scan_text = if (info) |ci| ci.content else raw_input;
+        var unsup = std.StringHashMap(usize).init(allocator);
+        defer {
+            var it = unsup.keyIterator();
+            while (it.next()) |k| allocator.free(k.*);
+            unsup.deinit();
+        }
+        var lines_it = std.mem.tokenizeAny(u8, scan_text, "\r\n");
+        while (lines_it.next()) |raw_line| {
+            const sep_idx = std.mem.indexOf(u8, raw_line, "://") orelse continue;
+            const scheme = std.mem.trim(u8, raw_line[0..sep_idx], " \t\r");
+            if (!isValidSchemeName(scheme)) continue;
+            var lc_buf: [64]u8 = undefined;
+            if (scheme.len > lc_buf.len) continue;
+            for (scheme, 0..) |ch, idx| lc_buf[idx] = std.ascii.toLower(ch);
+            if (isKnownOrIgnoredSchemeLower(lc_buf[0..scheme.len])) continue;
+            if (unsup.getPtr(scheme)) |ptr| {
+                ptr.* += 1;
+            } else {
+                const owned = try allocator.dupe(u8, scheme);
+                try unsup.put(owned, 1);
+            }
+        }
+        if (unsup.count() > 0) {
+            var keys = std.ArrayList([]const u8){};
+            defer keys.deinit(allocator);
+            var kit = unsup.keyIterator();
+            while (kit.next()) |k| try keys.append(allocator, k.*);
+            std.mem.sort([]const u8, keys.items, {}, struct {
+                fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                    return std.mem.order(u8, a, b) == .lt;
+                }
+            }.lessThan);
+            for (keys.items) |k| {
+                try w.print("⚫{s}节点：{d}个（不支持）\n", .{ k, unsup.get(k).? });
+            }
+        }
+    }
 }
 
 fn runFilterNodes(allocator: std.mem.Allocator, options: Options) !void {
@@ -8129,4 +8337,474 @@ test "Plan A: writeCompareDiffWithFormat emits formatted Chinese log lines" {
     try std.testing.expectEqual(@as(usize, 1), sum.param);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "🟣vless节点：HK-01，发现节点参数改变。") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "ℹ️节点变更分类：参数改变1个，名称改变0个，新增0个，删除0个。") != null);
+}
+
+fn detectJsonHasOutbound(allocator: std.mem.Allocator, content: []const u8) bool {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, content, .{}) catch return false;
+    defer parsed.deinit();
+    switch (parsed.value) {
+        .object => |obj| return obj.contains("outbounds") or obj.contains("outbound"),
+        .array => |arr| {
+            if (arr.items.len == 0) return false;
+            if (arr.items[0] != .object) return false;
+            return arr.items[0].object.contains("outbounds") or arr.items[0].object.contains("outbound");
+        },
+        else => return false,
+    }
+}
+
+fn runJsonlMeta(allocator: std.mem.Allocator, options: Options) !void {
+    const action = options.meta_action orelse return error.InvalidArguments;
+    const raw = try readInput(allocator, options.input);
+    defer allocator.free(raw);
+
+    var out = std.ArrayList(u8){};
+    defer out.deinit(allocator);
+    const w = out.writer(allocator);
+
+    if (std.mem.eql(u8, action, "groups")) {
+        var lines = std.mem.tokenizeAny(u8, raw, "\r\n");
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \t");
+            if (line.len == 0) continue;
+            var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch continue;
+            defer parsed.deinit();
+            if (parsed.value != .object) continue;
+            const grp = if (parsed.value.object.get("group")) |v| (if (v == .string and v.string.len > 0) v.string else "null") else "null";
+            try w.print("{s}\n", .{grp});
+        }
+    } else if (std.mem.eql(u8, action, "first-meta")) {
+        var lines = std.mem.tokenizeAny(u8, raw, "\r\n");
+        if (lines.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \t");
+            if (line.len > 0) {
+                var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+                defer parsed.deinit();
+                if (parsed.value == .object) {
+                    const obj = parsed.value.object;
+                    const ai = if (obj.get("_airport_identity")) |v| (if (v == .string) v.string else "") else "";
+                    const sc = if (obj.get("_source_scope")) |v| (if (v == .string) v.string else "") else "";
+                    const uh = if (obj.get("_source_url_hash")) |v| (if (v == .string) v.string else "") else "";
+                    const gp = if (obj.get("group")) |v| (if (v == .string) v.string else "") else "";
+                    try w.print("{s}\x1f{s}\x1f{s}\x1f{s}\n", .{ ai, sc, uh, gp });
+                }
+            }
+        }
+    } else if (std.mem.eql(u8, action, "rewrite-group")) {
+        const group_hash = options.group_hash orelse return error.InvalidArguments;
+        var lines = std.mem.tokenizeAny(u8, raw, "\r\n");
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \t");
+            if (line.len == 0) continue;
+            var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+            defer parsed.deinit();
+            if (parsed.value != .object) continue;
+            var obj = parsed.value.object;
+            try obj.put("group", .{ .string = group_hash });
+            try writeSortedJsonValue(w, allocator, .{ .object = obj });
+            try w.writeAll("\n");
+        }
+    } else if (std.mem.eql(u8, action, "strip-cache")) {
+        var lines = std.mem.tokenizeAny(u8, raw, "\r\n");
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \t");
+            if (line.len == 0) continue;
+            var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+            defer parsed.deinit();
+            if (parsed.value != .object) continue;
+            var obj = parsed.value.object;
+            _ = obj.swapRemove("_id");
+            _ = obj.swapRemove("_rev");
+            _ = obj.swapRemove("_updated_at");
+            _ = obj.swapRemove("_created_at");
+            try writeSortedJsonValue(w, allocator, .{ .object = obj });
+            try w.writeAll("\n");
+        }
+    } else {
+        return error.InvalidArguments;
+    }
+
+    if (options.output) |path| {
+        var f = try std.fs.cwd().createFile(path, .{ .truncate = true });
+        defer f.close();
+        try f.writeAll(out.items);
+    } else {
+        try std.fs.File.stdout().writeAll(out.items);
+    }
+}
+
+fn jsonFilledStr(v: ?std.json.Value) ?[]const u8 {
+    const val = v orelse return null;
+    if (val != .string or val.string.len == 0) return null;
+    return val.string;
+}
+
+fn jsonNonNegInt(v: ?std.json.Value) bool {
+    const val = v orelse return true;
+    return switch (val) {
+        .integer => |n| n >= 0,
+        .float => |f| f >= 0 and @floor(f) == f,
+        else => false,
+    };
+}
+
+fn jsonPortInt(v: ?std.json.Value) ?i64 {
+    const val = v orelse return null;
+    return switch (val) {
+        .integer => |n| if (n >= 1 and n <= 65535) n else null,
+        .float => |f| if (f >= 1 and f <= 65535 and @floor(f) == f) @intFromFloat(f) else null,
+        else => null,
+    };
+}
+
+fn splitTopLevelJsonObjectsCompactAlloc(allocator: std.mem.Allocator, raw: []const u8) ![][]u8 {
+    const clean = trimBom(raw);
+    var docs = std.ArrayList([]u8){};
+    errdefer {
+        for (docs.items) |d| allocator.free(d);
+        docs.deinit(allocator);
+    }
+    var cur = std.ArrayList(u8){};
+    defer cur.deinit(allocator);
+
+    var depth: usize = 0;
+    var quoted = false;
+    var escaped = false;
+    for (clean) |c| {
+        if (quoted) {
+            try cur.append(allocator, c);
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                quoted = false;
+            }
+            continue;
+        }
+        if (c == ' ' or c == '\t' or c == '\r' or c == '\n') continue;
+        if (depth == 0 and c != '{') continue;
+        try cur.append(allocator, c);
+        if (c == '"') {
+            quoted = true;
+        } else if (c == '{' or c == '[') {
+            depth += 1;
+        } else if (c == '}' or c == ']') {
+            if (depth > 0) depth -= 1;
+            if (depth == 0 and cur.items.len > 0) {
+                try docs.append(allocator, try cur.toOwnedSlice(allocator));
+            }
+        }
+    }
+    return try docs.toOwnedSlice(allocator);
+}
+
+fn sanitizeControlCharsAlloc(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    const out = try allocator.dupe(u8, text);
+    for (out) |*c| {
+        if (c.* < 0x20 or c.* == 0x7f) c.* = ' ';
+    }
+    return out;
+}
+
+const XdriveParseOutcome = struct {
+    lines: [][]u8,
+    total_count: usize,
+    kept_count: usize,
+
+    fn deinit(self: *XdriveParseOutcome, allocator: std.mem.Allocator) void {
+        for (self.lines) |l| allocator.free(l);
+        allocator.free(self.lines);
+    }
+};
+
+fn parseXdriveJsonDocumentsAlloc(
+    allocator: std.mem.Allocator,
+    raw: []const u8,
+    group: []const u8,
+    mode: []const u8,
+    exclude_pattern: ?[]const u8,
+    include_pattern: ?[]const u8,
+    keep_info_node: bool,
+    err_writer: anytype,
+) !XdriveParseOutcome {
+    const clean = trimBom(raw);
+    {
+        var env = std.json.parseFromSlice(std.json.Value, allocator, clean, .{}) catch {
+            try err_writer.writeAll("请输入一个完整的 XDRIVE 客户端 JSON，或由这些配置组成的非空数组。已保留原节点。\n");
+            return error.InvalidXdriveEnvelope;
+        };
+        defer env.deinit();
+        const env_ok = switch (env.value) {
+            .object => true,
+            .array => |arr| blk: {
+                if (arr.items.len == 0) break :blk false;
+                for (arr.items) |it| {
+                    if (it != .object) break :blk false;
+                }
+                break :blk true;
+            },
+            else => false,
+        };
+        if (!env_ok) {
+            try err_writer.writeAll("请输入一个完整的 XDRIVE 客户端 JSON，或由这些配置组成的非空数组。已保留原节点。\n");
+            return error.InvalidXdriveEnvelope;
+        }
+    }
+
+    const raw_docs = try splitTopLevelJsonObjectsCompactAlloc(allocator, clean);
+    defer {
+        for (raw_docs) |d| allocator.free(d);
+        allocator.free(raw_docs);
+    }
+
+    var exclude_filter = try KeywordFilter.init(allocator, exclude_pattern);
+    defer exclude_filter.deinit(allocator);
+    var include_filter = try KeywordFilter.init(allocator, include_pattern);
+    defer include_filter.deinit(allocator);
+
+    var out_lines = std.ArrayList([]u8){};
+    errdefer {
+        for (out_lines.items) |l| allocator.free(l);
+        out_lines.deinit(allocator);
+    }
+
+    for (raw_docs, 0..) |doc_raw, idx| {
+        const item_no = idx + 1;
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, doc_raw, .{}) catch {
+            try err_writer.print("第 {d} 个 XDRIVE 配置无效（字段类型或配置结构），本次导入已取消。\n", .{item_no});
+            return error.InvalidXdriveItem;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            try err_writer.print("第 {d} 个 XDRIVE 配置无效（字段类型或配置结构），本次导入已取消。\n", .{item_no});
+            return error.InvalidXdriveItem;
+        }
+        const doc = parsed.value.object;
+        const ob_val = blk: {
+            const raw_ob = doc.get("outbound") orelse doc.get("outbounds") orelse break :blk null;
+            if (raw_ob == .array) {
+                break :blk if (raw_ob.array.items.len > 0 and raw_ob.array.items[0] == .object) raw_ob.array.items[0].object else null;
+            }
+            break :blk if (raw_ob == .object) raw_ob.object else null;
+        };
+        if (ob_val == null) {
+            try err_writer.print("第 {d} 个 XDRIVE 配置无效（VLESS / XDRIVE），本次导入已取消。\n", .{item_no});
+            return error.InvalidXdriveItem;
+        }
+        const ob = ob_val.?;
+        const proto = jsonFilledStr(ob.get("protocol")) orelse "";
+        const stream = if (ob.get("streamSettings")) |v| (if (v == .object) v.object else null) else null;
+        const network = if (stream) |s| (jsonFilledStr(s.get("network")) orelse "") else "";
+        if (!std.mem.eql(u8, proto, "vless") or !std.mem.eql(u8, network, "xdrive")) {
+            try err_writer.print("第 {d} 个 XDRIVE 配置无效（VLESS / XDRIVE），本次导入已取消。\n", .{item_no});
+            return error.InvalidXdriveItem;
+        }
+        const sec_val = stream.?.get("security");
+        const sec_ok = if (sec_val == null or sec_val.? == .null)
+            true
+        else if (sec_val.? == .string)
+            (sec_val.?.string.len == 0 or std.mem.eql(u8, sec_val.?.string, "none") or std.mem.eql(u8, sec_val.?.string, "tls"))
+        else
+            false;
+        if (!sec_ok) {
+            try err_writer.print("第 {d} 个 XDRIVE 配置无效（传输安全仅支持 TLS 或关闭），本次导入已取消。\n", .{item_no});
+            return error.InvalidXdriveItem;
+        }
+
+        const settings = if (ob.get("settings")) |v| (if (v == .object) v.object else null) else null;
+        const vnext0 = blk: {
+            const s = settings orelse break :blk null;
+            const vn = s.get("vnext") orelse break :blk null;
+            if (vn == .array and vn.array.items.len > 0 and vn.array.items[0] == .object) break :blk vn.array.items[0].object;
+            break :blk null;
+        };
+        const address = if (vnext0) |vn| jsonFilledStr(vn.get("address")) else null;
+        const port = if (vnext0) |vn| jsonPortInt(vn.get("port")) else null;
+        if (address == null or port == null) {
+            try err_writer.print("第 {d} 个 XDRIVE 配置无效（地址或端口），本次导入已取消。\n", .{item_no});
+            return error.InvalidXdriveItem;
+        }
+
+        const user0 = blk: {
+            const users = vnext0.?.get("users") orelse break :blk null;
+            if (users == .array and users.array.items.len > 0 and users.array.items[0] == .object) break :blk users.array.items[0].object;
+            break :blk null;
+        };
+        const uid = if (user0) |u| jsonFilledStr(u.get("id")) else null;
+        const enc = if (user0) |u| jsonFilledStr(u.get("encryption")) else null;
+        const flow = if (user0) |u| (if (u.get("flow")) |fv| (if (fv == .string) fv.string else if (fv == .null) "" else "invalid") else "") else "";
+        if (uid == null or enc == null or std.mem.eql(u8, enc.?, "none") or flow.len > 0) {
+            try err_writer.print("第 {d} 个 XDRIVE 配置无效（UUID、encryption 或 flow），本次导入已取消。\n", .{item_no});
+            return error.InvalidXdriveItem;
+        }
+
+        const mux = if (ob.get("mux")) |v| (if (v == .object) v.object else null) else null;
+        const mux_enabled = if (mux) |m| (if (m.get("enabled")) |ev| (ev == .bool and ev.bool) else false) else false;
+        const mux_udp = if (mux) |m| (if (m.get("xudpProxyUDP443")) |uv| (if (uv == .string) uv.string else "") else "") else "";
+        if (!mux_enabled or !jsonNonNegInt(mux.?.get("concurrency")) or !jsonNonNegInt(mux.?.get("xudpConcurrency")) or std.mem.eql(u8, mux_udp, "skip")) {
+            try err_writer.print("第 {d} 个 XDRIVE 配置无效（Mux），本次导入已取消。\n", .{item_no});
+            return error.InvalidXdriveItem;
+        }
+
+        const store = if (stream.?.get("xdriveSettings")) |v| (if (v == .object) v.object else null) else null;
+        const store_ok = blk: {
+            const st = store orelse break :blk false;
+            const svc = jsonFilledStr(st.get("service")) orelse break :blk false;
+            if (std.mem.eql(u8, svc, "template")) {
+                const tpl = if (st.get("template")) |v| (if (v == .object) v.object else null) else null;
+                const t = tpl orelse break :blk false;
+                const put_o = if (t.get("put")) |v| (if (v == .object) v.object else null) else null;
+                const get_o = if (t.get("get")) |v| (if (v == .object) v.object else null) else null;
+                const del_o = if (t.get("delete")) |v| (if (v == .object) v.object else null) else null;
+                const lst_o = if (t.get("list")) |v| (if (v == .object) v.object else null) else null;
+                if (put_o == null or get_o == null or del_o == null or lst_o == null) break :blk false;
+                break :blk jsonFilledStr(put_o.?.get("url")) != null and
+                    jsonFilledStr(get_o.?.get("url")) != null and
+                    jsonFilledStr(del_o.?.get("url")) != null and
+                    jsonFilledStr(lst_o.?.get("url")) != null and
+                    jsonFilledStr(lst_o.?.get("namesRegex")) != null;
+            } else if (std.mem.eql(u8, svc, "s3")) {
+                if (jsonFilledStr(st.get("remoteFolder")) == null) break :blk false;
+                const s3 = if (st.get("s3")) |v| (if (v == .object) v.object else null) else null;
+                const s3o = s3 orelse break :blk false;
+                if (jsonFilledStr(s3o.get("bucket")) == null) break :blk false;
+                const ep = jsonFilledStr(s3o.get("endpoint")) orelse break :blk false;
+                if (!startsWithIgnoreAsciiCase(ep, "http://") and !startsWithIgnoreAsciiCase(ep, "https://")) break :blk false;
+                const sec = st.get("secrets") orelse break :blk false;
+                if (sec != .array or sec.array.items.len < 2 or sec.array.items.len > 3) break :blk false;
+                break :blk jsonFilledStr(sec.array.items[0]) != null and jsonFilledStr(sec.array.items[1]) != null;
+            } else if (std.mem.eql(u8, svc, "google-drive") or std.mem.eql(u8, svc, "Google Drive")) {
+                if (jsonFilledStr(st.get("remoteFolder")) == null) break :blk false;
+                const sec = st.get("secrets") orelse break :blk false;
+                if (sec != .array or sec.array.items.len != 3) break :blk false;
+                for (sec.array.items) |it| {
+                    if (jsonFilledStr(it) == null) break :blk false;
+                }
+                break :blk true;
+            } else if (std.mem.eql(u8, svc, "local")) {
+                break :blk jsonFilledStr(st.get("remoteFolder")) != null;
+            }
+            break :blk false;
+        };
+        if (!store_ok) {
+            try err_writer.print("第 {d} 个 XDRIVE 配置无效（存储后端参数），本次导入已取消。\n", .{item_no});
+            return error.InvalidXdriveItem;
+        }
+
+        const raw_name = jsonFilledStr(doc.get("remarks")) orelse jsonFilledStr(ob.get("tag")) orelse blk: {
+            break :blk try std.fmt.allocPrint(allocator, "XDRIVE {s}:{d}", .{ address.?, port.? });
+        };
+        const owns_raw_name = (jsonFilledStr(doc.get("remarks")) == null and jsonFilledStr(ob.get("tag")) == null);
+        defer if (owns_raw_name) allocator.free(raw_name);
+        const clean_name = try sanitizeControlCharsAlloc(allocator, raw_name);
+        defer allocator.free(clean_name);
+
+        var line_buf = std.ArrayList(u8){};
+        defer line_buf.deinit(allocator);
+        const lw = line_buf.writer(allocator);
+        try lw.writeAll("{\"xray_alterid\":\"0\",\"xray_encryption\":\"none\",\"xray_network\":\"tcp\",\"xray_headtype_tcp\":\"none\",\"xray_headtype_kcp\":\"none\",\"xray_headtype_quic\":\"none\",\"xray_grpc_mode\":\"gun\",\"xray_xhttp_mode\":\"auto\",\"xray_network_security\":\"none\",\"type\":\"4\",\"xray_prot\":\"vless\",\"xray_use_json\":\"1\",\"_b64_mode\":\"raw\",\"xray_json\":");
+        try writeJsonString(lw, doc_raw);
+        try lw.writeAll(",\"name\":");
+        try writeJsonString(lw, clean_name);
+        try lw.writeAll(",\"server\":");
+        try writeJsonString(lw, address.?);
+        try lw.writeAll(",\"mode\":");
+        try writeJsonString(lw, mode);
+        if (group.len > 0) {
+            try lw.writeAll(",\"group\":");
+            try writeJsonString(lw, group);
+        }
+        try lw.writeAll("}");
+
+        const rendered = try line_buf.toOwnedSlice(allocator);
+        if (exclude_filter.enabled() or include_filter.enabled() or !keep_info_node) {
+            var cmp_node = try parseCompareNodeAlloc(allocator, rendered, false);
+            defer cmp_node.deinit(allocator);
+            if (!(try shouldKeepRenderedNode(allocator, cmp_node, &exclude_filter, &include_filter, keep_info_node))) {
+                allocator.free(rendered);
+                continue;
+            }
+        }
+        try out_lines.append(allocator, rendered);
+    }
+
+    const lines_slice = try out_lines.toOwnedSlice(allocator);
+    return .{
+        .lines = lines_slice,
+        .total_count = raw_docs.len,
+        .kept_count = lines_slice.len,
+    };
+}
+
+fn runParseXdrive(allocator: std.mem.Allocator, options: Options) !void {
+    const raw = try readInput(allocator, options.input);
+    defer allocator.free(raw);
+
+    var outcome = parseXdriveJsonDocumentsAlloc(
+        allocator,
+        raw,
+        options.group orelse "",
+        options.mode orelse "7",
+        options.exclude_pattern,
+        options.include_pattern,
+        options.keep_info_node,
+        std.fs.File.stderr().deprecatedWriter(),
+    ) catch std.process.exit(1);
+    defer outcome.deinit(allocator);
+
+    var out_buf = std.ArrayList(u8){};
+    defer out_buf.deinit(allocator);
+    for (outcome.lines) |line| {
+        try out_buf.appendSlice(allocator, line);
+        try out_buf.append(allocator, '\n');
+    }
+    if (options.output) |path| {
+        var f = try std.fs.cwd().createFile(path, .{ .truncate = true });
+        defer f.close();
+        try f.writeAll(out_buf.items);
+    } else {
+        try std.fs.File.stdout().writeAll(out_buf.items);
+    }
+    if (options.output != null) {
+        try std.fs.File.stdout().deprecatedWriter().print("total={d} kept={d}\n", .{ outcome.total_count, outcome.kept_count });
+    }
+}
+
+test "P2-1: KeywordFilter supports POSIX ERE regex alongside region aliases" {
+    const a = std.testing.allocator;
+    var f = try KeywordFilter.init(a, "^(HK|SG)-[0-9]{1,3}$,日本,[a,b]-test");
+    defer f.deinit(a);
+    try std.testing.expect(f.matches("HK-01"));
+    try std.testing.expect(f.matches("sg-999"));
+    try std.testing.expect(!f.matches("HK-1234"));
+    try std.testing.expect(!f.matches("US-01"));
+    try std.testing.expect(f.matches("🇯🇵 Japan Tokyo 01"));
+    try std.testing.expect(f.matches("a-test"));
+    try std.testing.expect(f.matches(",-test"));
+}
+
+test "P2-4: parseXdriveJsonDocumentsAlloc validates S3 XDRIVE doc and rejects invalid" {
+    const a = std.testing.allocator;
+    const valid_doc =
+        \\{"remarks":"MyXdrive","outbound":{"protocol":"vless","settings":{"vnext":[{"address":"x.example.com","port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111","encryption":"mlkem768x25519plus.native.0rtt.abc"}]}]},"streamSettings":{"network":"xdrive","security":"tls","xdriveSettings":{"service":"local","remoteFolder":"/tmp/xd"}},"mux":{"enabled":true,"concurrency":8,"xudpConcurrency":16,"xudpProxyUDP443":"reject"}}}
+    ;
+    var err_buf = std.ArrayList(u8){};
+    defer err_buf.deinit(a);
+    var res = try parseXdriveJsonDocumentsAlloc(a, valid_doc, "grp_1234", "7", null, null, true, err_buf.writer(a));
+    defer res.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), res.total_count);
+    try std.testing.expectEqual(@as(usize, 1), res.kept_count);
+    try std.testing.expect(std.mem.indexOf(u8, res.lines[0], "\"name\":\"MyXdrive\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res.lines[0], "\"xray_use_json\":\"1\"") != null);
+    try std.testing.expect(detectJsonHasOutbound(a, valid_doc));
+
+    var res_filtered = try parseXdriveJsonDocumentsAlloc(a, valid_doc, "grp_1234", "7", "^MyXdrive$", null, true, err_buf.writer(a));
+    defer res_filtered.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), res_filtered.total_count);
+    try std.testing.expectEqual(@as(usize, 0), res_filtered.kept_count);
+
+    const bad_doc = "{\"remarks\":\"Bad\",\"outbound\":{\"protocol\":\"vmess\"}}";
+    try std.testing.expectError(error.InvalidXdriveItem, parseXdriveJsonDocumentsAlloc(a, bad_doc, "", "7", null, null, true, err_buf.writer(a)));
+    try std.testing.expect(std.mem.indexOf(u8, err_buf.items, "VLESS / XDRIVE") != null);
 }

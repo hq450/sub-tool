@@ -4,7 +4,7 @@ const c_regex = @cImport({
     @cInclude("regex.h");
 });
 
-const app_version = "0.1.44";
+const app_version = "0.1.45";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -7579,7 +7579,7 @@ fn isBareIpv4WithOptionalPort(text: []const u8) bool {
     return parts == 4;
 }
 
-fn filterPrivateAirportDnsUrl(raw_in: []const u8) ?[]const u8 {
+fn parseValidAirportDnsUrl(raw_in: []const u8, private_only: bool) ?[]const u8 {
     var raw = std.mem.trim(u8, raw_in, " \t\r\n");
     raw = std.mem.trim(u8, raw, "\"'");
     if (raw.len == 0) return null;
@@ -7655,15 +7655,266 @@ fn filterPrivateAirportDnsUrl(raw_in: []const u8) ?[]const u8 {
 
     if (std.mem.eql(u8, host_low, "127.0.0.1") or std.mem.eql(u8, host_low, "localhost")) return null;
 
-    const is_pub = isWellKnownPublicDnsHost(host_low);
-    const has_custom_port = (port != def_port);
-    const has_token_path = (path.len > 0 and
-        !std.mem.eql(u8, path, "/") and
-        !std.mem.eql(u8, path, "/dns-query") and
-        !std.mem.eql(u8, path, "/resolve"));
-    if (is_pub and !has_custom_port and !has_token_path) return null;
+    if (private_only) {
+        const is_pub = isWellKnownPublicDnsHost(host_low);
+        const has_custom_port = (port != def_port);
+        const has_token_path = (path.len > 0 and
+            !std.mem.eql(u8, path, "/") and
+            !std.mem.eql(u8, path, "/dns-query") and
+            !std.mem.eql(u8, path, "/resolve"));
+        if (is_pub and !has_custom_port and !has_token_path) return null;
+    }
 
     return raw;
+}
+
+fn filterPrivateAirportDnsUrl(raw_in: []const u8) ?[]const u8 {
+    return parseValidAirportDnsUrl(raw_in, true);
+}
+
+fn isValidPolicyDomainCore(domain: []const u8) bool {
+    if (domain.len == 0 or domain.len > 253) return false;
+    if (domain[0] == '.' or domain[domain.len - 1] == '.' or domain[0] == '-' or domain[domain.len - 1] == '-') return false;
+    if (std.mem.indexOfScalar(u8, domain, '.') == null) return false;
+    var prev: u8 = 0;
+    for (domain) |ch| {
+        if (ch == '.' and prev == '.') return false;
+        const ok = (ch >= 'a' and ch <= 'z') or (ch >= '0' and ch <= '9') or ch == '.' or ch == '-';
+        if (!ok) return false;
+        prev = ch;
+    }
+    return true;
+}
+
+fn normalizeDnsPolicyPatternAlloc(allocator: std.mem.Allocator, raw_in: []const u8) !?[]u8 {
+    var s = std.mem.trim(u8, raw_in, " \t\r\n");
+    s = std.mem.trim(u8, s, "\"'");
+    s = std.mem.trim(u8, s, " \t");
+    if (s.len == 0) return null;
+
+    var prefix: []const u8 = "";
+    var body: []const u8 = s;
+    if (std.ascii.startsWithIgnoreCase(s, "full:")) {
+        body = s[5..];
+    } else if (std.ascii.startsWithIgnoreCase(s, "domain:")) {
+        prefix = "+.";
+        body = s[7..];
+    } else if (std.mem.indexOfScalar(u8, s, ':') != null) {
+        // Unsupported Clash matcher (geosite:, rule-set:, regexp:, etc.)
+        return null;
+    } else if (std.mem.startsWith(u8, s, "+.")) {
+        prefix = "+.";
+        body = s[2..];
+    } else if (std.mem.startsWith(u8, s, "*.")) {
+        prefix = "*.";
+        body = s[2..];
+    } else if (s[0] == '.') {
+        prefix = ".";
+        body = s[1..];
+    }
+
+    body = std.mem.trimRight(u8, body, ".");
+    if (body.len == 0 or body.len > 253) return null;
+    var lower = try allocator.alloc(u8, body.len);
+    defer allocator.free(lower);
+    for (body, 0..) |ch, i| lower[i] = std.ascii.toLower(ch);
+    if (!isValidPolicyDomainCore(lower)) return null;
+
+    return try std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, lower });
+}
+
+fn appendDnsPolicyEntries(
+    allocator: std.mem.Allocator,
+    lines_out: *std.ArrayList([]u8),
+    raw_pattern_key: []const u8,
+    raw_url: []const u8,
+) !void {
+    const clean_url = parseValidAirportDnsUrl(raw_url, false) orelse return;
+    var key_trim = std.mem.trim(u8, raw_pattern_key, " \t\r\n");
+    key_trim = std.mem.trim(u8, key_trim, "\"'");
+    var pit = std.mem.splitScalar(u8, key_trim, ',');
+    while (pit.next()) |part| {
+        const pat = (try normalizeDnsPolicyPatternAlloc(allocator, part)) orelse continue;
+        defer allocator.free(pat);
+        const line = try std.fmt.allocPrint(allocator, "policy={s}|{s}", .{ pat, clean_url });
+        var dup = false;
+        for (lines_out.items) |existing| {
+            if (std.mem.eql(u8, existing, line)) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            allocator.free(line);
+        } else {
+            try lines_out.append(allocator, line);
+        }
+    }
+}
+
+fn appendDnsPolicyValue(
+    allocator: std.mem.Allocator,
+    lines_out: *std.ArrayList([]u8),
+    raw_pattern_key: []const u8,
+    raw_val_in: []const u8,
+) !void {
+    const raw_val = std.mem.trim(u8, raw_val_in, " \t\r\n");
+    if (raw_val.len == 0) return;
+    if (raw_val.len >= 2 and raw_val[0] == '[') {
+        if (std.mem.lastIndexOfScalar(u8, raw_val, ']')) |close_idx| {
+            const inside = raw_val[1..close_idx];
+            var sit = std.mem.splitScalar(u8, inside, ',');
+            while (sit.next()) |elem| {
+                try appendDnsPolicyEntries(allocator, lines_out, raw_pattern_key, elem);
+            }
+            return;
+        }
+    }
+    try appendDnsPolicyEntries(allocator, lines_out, raw_pattern_key, raw_val);
+}
+
+fn parseClashDnsPolicyFlowMap(
+    allocator: std.mem.Allocator,
+    lines_out: *std.ArrayList([]u8),
+    content: []const u8,
+) !void {
+    var start: usize = 0;
+    var in_single = false;
+    var in_double = false;
+    var escape = false;
+    var bracket_depth: usize = 0;
+    var idx: usize = 0;
+    while (idx <= content.len) : (idx += 1) {
+        const at_end = idx == content.len;
+        if (!at_end) {
+            const ch = content[idx];
+            if (escape) {
+                escape = false;
+                continue;
+            }
+            if (in_double and ch == '\\') {
+                escape = true;
+                continue;
+            }
+            if (!in_double and ch == '\'') {
+                in_single = !in_single;
+                continue;
+            }
+            if (!in_single and ch == '"') {
+                in_double = !in_double;
+                continue;
+            }
+            if (in_single or in_double) continue;
+            if (ch == '[') {
+                bracket_depth += 1;
+                continue;
+            }
+            if (ch == ']') {
+                if (bracket_depth > 0) bracket_depth -= 1;
+                continue;
+            }
+            if (!(ch == ',' and bracket_depth == 0)) continue;
+        }
+        const segment = std.mem.trim(u8, content[start..idx], " \t");
+        if (segment.len > 0) {
+            if (splitYamlKeyValue(segment)) |kv| {
+                try appendDnsPolicyValue(allocator, lines_out, kv.key, kv.value);
+            }
+        }
+        start = idx + 1;
+    }
+}
+
+fn extractClashDnsPolicyLinesAlloc(allocator: std.mem.Allocator, raw: []const u8, policy_key: []const u8) ![][]u8 {
+    var items = std.ArrayList([]u8){};
+    errdefer {
+        for (items.items) |v| allocator.free(v);
+        items.deinit(allocator);
+    }
+
+    const State = enum { none, dns, policy_map, policy_list };
+    var state: State = .none;
+    var dns_indent: usize = 0;
+    var map_indent: usize = 0;
+    var key_indent: usize = 0;
+    var cur_key: ?[]u8 = null;
+    defer if (cur_key) |k| allocator.free(k);
+
+    const cleaned = trimBom(raw);
+    var it = std.mem.splitScalar(u8, cleaned, '\n');
+    while (it.next()) |raw_line| {
+        const line = std.mem.trimRight(u8, raw_line, "\r");
+        const no_comment = trimYamlComment(line);
+        const trimmed = std.mem.trim(u8, no_comment, " \t");
+        if (trimmed.len == 0 or trimmed[0] == '#') continue;
+
+        var indent: usize = 0;
+        while (indent < line.len and line[indent] == ' ') : (indent += 1) {}
+
+        if (state == .none and std.mem.eql(u8, trimmed, "dns:")) {
+            state = .dns;
+            dns_indent = indent;
+            continue;
+        }
+        if (state != .none and indent <= dns_indent and !std.mem.eql(u8, trimmed, "dns:")) {
+            state = .none;
+            continue;
+        }
+        if (state == .none) continue;
+
+        if (state == .policy_list) {
+            if (indent < key_indent or (indent == key_indent and trimmed[0] != '-')) {
+                state = .policy_map;
+            } else if (trimmed[0] == '-') {
+                if (cur_key) |ck| {
+                    const item = std.mem.trimLeft(u8, trimmed[1..], " \t");
+                    try appendDnsPolicyEntries(allocator, &items, ck, item);
+                }
+                continue;
+            } else {
+                state = .policy_map;
+            }
+        }
+
+        if (state == .policy_map) {
+            if (indent <= map_indent) {
+                state = .dns;
+            } else if (splitYamlKeyValue(trimmed)) |kv| {
+                const rest = std.mem.trim(u8, kv.value, " \t");
+                if (rest.len == 0) {
+                    setOwnedOptionalString(allocator, &cur_key, try allocator.dupe(u8, kv.key));
+                    key_indent = indent;
+                    state = .policy_list;
+                } else {
+                    try appendDnsPolicyValue(allocator, &items, kv.key, rest);
+                }
+                continue;
+            }
+        }
+
+        if (state == .dns) {
+            if (trimmed.len > policy_key.len and std.mem.startsWith(u8, trimmed, policy_key) and trimmed[policy_key.len] == ':') {
+                const rest = std.mem.trim(u8, trimmed[policy_key.len + 1 ..], " \t");
+                if (rest.len >= 2 and rest[0] == '{' and rest[rest.len - 1] == '}') {
+                    try parseClashDnsPolicyFlowMap(allocator, &items, rest[1 .. rest.len - 1]);
+                    continue;
+                }
+                if (rest.len == 0) {
+                    state = .policy_map;
+                    map_indent = indent;
+                    continue;
+                }
+            }
+        }
+    }
+
+    const SortCtx = struct {
+        fn lessThan(_: void, a: []u8, b: []u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    };
+    std.mem.sort([]u8, items.items, {}, SortCtx.lessThan);
+    return try items.toOwnedSlice(allocator);
 }
 
 fn extractClashDnsUrlsAlloc(allocator: std.mem.Allocator, raw: []const u8, target_key: []const u8, private_only: bool) ![][]u8 {
@@ -7761,17 +8012,40 @@ fn runExtractDns(allocator: std.mem.Allocator, options: Options) !void {
     defer allocator.free(raw);
 
     const key = options.dns_key orelse "nameserver";
-    const urls = try extractClashDnsUrlsAlloc(allocator, raw, key, options.private_only);
-    defer {
-        for (urls) |u| allocator.free(u);
-        allocator.free(urls);
-    }
-
     var out = std.ArrayList(u8){};
     defer out.deinit(allocator);
-    for (urls) |u| {
-        try out.appendSlice(allocator, u);
-        try out.append(allocator, '\n');
+
+    if (std.mem.eql(u8, key, "proxy-server-nameserver-policy")) {
+        const policies = try extractClashDnsPolicyLinesAlloc(allocator, raw, key);
+        defer {
+            for (policies) |p| allocator.free(p);
+            allocator.free(policies);
+        }
+        for (policies) |p| {
+            try out.appendSlice(allocator, p);
+            try out.append(allocator, '\n');
+        }
+    } else {
+        const urls = try extractClashDnsUrlsAlloc(allocator, raw, key, options.private_only);
+        defer {
+            for (urls) |u| allocator.free(u);
+            allocator.free(urls);
+        }
+        for (urls) |u| {
+            try out.appendSlice(allocator, u);
+            try out.append(allocator, '\n');
+        }
+        if (std.mem.eql(u8, key, "proxy-server-nameserver")) {
+            const policies = try extractClashDnsPolicyLinesAlloc(allocator, raw, "proxy-server-nameserver-policy");
+            defer {
+                for (policies) |p| allocator.free(p);
+                allocator.free(policies);
+            }
+            for (policies) |p| {
+                try out.appendSlice(allocator, p);
+                try out.append(allocator, '\n');
+            }
+        }
     }
 
     if (options.output) |path| {
@@ -9787,4 +10061,39 @@ test "clash yaml xhttp download-settings respects force_secure and filter-xray-r
     var chk2 = try checkXrayRetiredNodeAlloc(a, p2.value.object);
     defer chk2.deinit(a);
     try std.testing.expect(chk2.warn_reason == null and chk2.hard_reason == null);
+}
+
+test "extract-dns parses proxy-server-nameserver-policy without mixing into default list (#33976)" {
+    const a = std.testing.allocator;
+    const sample =
+        \\dns:
+        \\  proxy-server-nameserver:
+        \\    - https://default.example/dns-query
+        \\    - 223.5.5.5
+        \\  proxy-server-nameserver-policy:
+        \\    "+.special.example":
+        \\      - https://resolver.example:8443/team/dns-query
+        \\    "exact.one.example,*.wild.example": [https://r2.example/custom]
+        \\    "geosite:cn": 223.5.5.5
+        \\    "single.example": tls://dot.example:853
+        \\
+    ;
+    const urls = try extractClashDnsUrlsAlloc(a, sample, "proxy-server-nameserver", true);
+    defer {
+        for (urls) |u| a.free(u);
+        a.free(urls);
+    }
+    try std.testing.expectEqual(@as(usize, 1), urls.len);
+    try std.testing.expectEqualStrings("https://default.example/dns-query", urls[0]);
+
+    const policies = try extractClashDnsPolicyLinesAlloc(a, sample, "proxy-server-nameserver-policy");
+    defer {
+        for (policies) |p| a.free(p);
+        a.free(policies);
+    }
+    try std.testing.expectEqual(@as(usize, 4), policies.len);
+    try std.testing.expectEqualStrings("policy=*.wild.example|https://r2.example/custom", policies[0]);
+    try std.testing.expectEqualStrings("policy=+.special.example|https://resolver.example:8443/team/dns-query", policies[1]);
+    try std.testing.expectEqualStrings("policy=exact.one.example|https://r2.example/custom", policies[2]);
+    try std.testing.expectEqualStrings("policy=single.example|tls://dot.example:853", policies[3]);
 }

@@ -4,7 +4,7 @@ const c_regex = @cImport({
     @cInclude("regex.h");
 });
 
-const app_version = "0.1.45";
+const app_version = "0.1.46";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -2219,6 +2219,26 @@ fn appendReuseFieldsAlloc(allocator: std.mem.Allocator, base_json: []const u8, i
     return try out.toOwnedSlice(allocator);
 }
 
+fn effectiveFancyssNodeMode(options: Options, node: NormalizedNode) []const u8 {
+    const requested = if (options.mode) |m| (if (m.len > 0) m else "7") else "7";
+    if (std.mem.eql(u8, requested, "7")) {
+        if (std.mem.eql(u8, node.scheme, "naive+https") or std.mem.eql(u8, node.scheme, "naive+quic")) {
+            return "2";
+        }
+        if (std.mem.eql(u8, node.scheme, "ss")) {
+            if (node.obfs) |obfs| {
+                if (std.mem.eql(u8, obfs, "tls")) return "2";
+            }
+        }
+        if (std.mem.eql(u8, node.scheme, "tuic")) {
+            if (options.pkg_type) |pkg| {
+                if (stringEqualsIgnoreCase(pkg, "lite")) return "2";
+            }
+        }
+    }
+    return requested;
+}
+
 fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode, options: Options) !?[]u8 {
     if (options.pkg_type) |pkg_type| {
         if (!std.mem.eql(u8, pkg_type, "full") and
@@ -2232,6 +2252,7 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
     defer out.deinit(allocator);
     const writer = out.writer(allocator);
     var first = true;
+    const node_mode = effectiveFancyssNodeMode(options, node);
     try writer.writeAll("{");
 
     if (std.mem.eql(u8, node.scheme, "ss")) {
@@ -2242,7 +2263,7 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
 
         try jsonFieldMaybeString(writer, &first, "group", group_hash);
         try jsonFieldMaybeString(writer, &first, "method", node.method);
-        try jsonFieldMaybeString(writer, &first, "mode", options.mode);
+        try jsonFieldString(writer, &first, "mode", node_mode);
         try jsonFieldString(writer, &first, "name", node.name);
         try jsonFieldMaybeString(writer, &first, "password", password_b64);
         try jsonFieldPort(writer, &first, "port", node.port);
@@ -2256,7 +2277,7 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
 
         try jsonFieldMaybeString(writer, &first, "group", group_hash);
         try jsonFieldMaybeString(writer, &first, "method", node.method);
-        try jsonFieldMaybeString(writer, &first, "mode", options.mode);
+        try jsonFieldString(writer, &first, "mode", node_mode);
         try jsonFieldString(writer, &first, "name", node.name);
         try jsonFieldMaybeString(writer, &first, "password", node.password);
         try jsonFieldPort(writer, &first, "port", node.port);
@@ -2286,7 +2307,7 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
         const kcp_seed = if (std.mem.eql(u8, network, "kcp")) path_value else null;
 
         try jsonFieldMaybeString(writer, &first, "group", group_hash);
-        try jsonFieldMaybeString(writer, &first, "mode", options.mode);
+        try jsonFieldString(writer, &first, "mode", node_mode);
         try jsonFieldString(writer, &first, "name", node.name);
         try jsonFieldPort(writer, &first, "port", node.port);
         try jsonFieldString(writer, &first, "server", node.server);
@@ -2351,7 +2372,7 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
         const encryption = nonEmptyOr(node.method, if (std.mem.eql(u8, node.scheme, "vmess")) "auto" else "none");
 
         try jsonFieldMaybeString(writer, &first, "group", group_hash);
-        try jsonFieldMaybeString(writer, &first, "mode", options.mode);
+        try jsonFieldString(writer, &first, "mode", node_mode);
         try jsonFieldString(writer, &first, "name", node.name);
         try jsonFieldPort(writer, &first, "port", node.port);
         try jsonFieldString(writer, &first, "server", node.server);
@@ -2435,7 +2456,7 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
         }
 
         try jsonFieldMaybeString(writer, &first, "group", group_hash);
-        try jsonFieldMaybeString(writer, &first, "mode", options.mode);
+        try jsonFieldString(writer, &first, "mode", node_mode);
         try jsonFieldString(writer, &first, "name", node.name);
         try jsonFieldPort(writer, &first, "port", node.port);
         try jsonFieldString(writer, &first, "server", node.server);
@@ -2460,7 +2481,7 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
         defer if (password_b64) |v| allocator.free(v);
 
         try jsonFieldMaybeString(writer, &first, "group", group_hash);
-        try jsonFieldMaybeString(writer, &first, "mode", options.mode);
+        try jsonFieldString(writer, &first, "mode", node_mode);
         try jsonFieldString(writer, &first, "name", node.name);
         try jsonFieldString(writer, &first, "type", "6");
         try jsonFieldMaybeString(writer, &first, "naive_prot", node.protocol);
@@ -2475,7 +2496,7 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
         defer allocator.free(tuic_json_b64);
 
         try jsonFieldMaybeString(writer, &first, "group", group_hash);
-        try jsonFieldMaybeString(writer, &first, "mode", options.mode);
+        try jsonFieldString(writer, &first, "mode", node_mode);
         try jsonFieldString(writer, &first, "name", node.name);
         try jsonFieldMaybeString(writer, &first, "tuic_json", tuic_json_b64);
         try jsonFieldString(writer, &first, "type", "7");
@@ -2496,7 +2517,7 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
             null;
 
         try jsonFieldMaybeString(writer, &first, "group", group_hash);
-        try jsonFieldMaybeString(writer, &first, "mode", options.mode);
+        try jsonFieldString(writer, &first, "mode", node_mode);
         try jsonFieldString(writer, &first, "name", node.name);
         try jsonFieldString(writer, &first, "type", "8");
         try jsonFieldString(writer, &first, "hy2_server", node.server);
@@ -2525,7 +2546,7 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
         const ai = effectiveAllowInsecure(node, options);
 
         try jsonFieldMaybeString(writer, &first, "group", group_hash);
-        try jsonFieldMaybeString(writer, &first, "mode", options.mode);
+        try jsonFieldString(writer, &first, "mode", node_mode);
         try jsonFieldString(writer, &first, "name", node.name);
         try jsonFieldString(writer, &first, "type", "9");
         try jsonFieldString(writer, &first, "anytls_server", node.server);
@@ -2548,7 +2569,7 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
         defer allocator.free(socks_json_b64);
 
         try jsonFieldMaybeString(writer, &first, "group", group_hash);
-        try jsonFieldMaybeString(writer, &first, "mode", options.mode);
+        try jsonFieldString(writer, &first, "mode", node_mode);
         try jsonFieldString(writer, &first, "name", node.name);
         try jsonFieldString(writer, &first, "type", "4");
         try jsonFieldString(writer, &first, "xray_prot", "socks");
@@ -8931,7 +8952,9 @@ fn ensureHashDefaultField(arena: std.mem.Allocator, obj: *std.json.ObjectMap, ke
 
 fn applyNodeDefaultFieldsForHash(arena: std.mem.Allocator, obj: *std.json.ObjectMap) !void {
     const node_type = if (obj.get("type")) |v| (if (v == .string) v.string else "") else "";
-    try ensureHashDefaultField(arena, obj, "mode", "2");
+    const ss_obfs = if (obj.get("ss_obfs")) |v| (if (v == .string) v.string else "") else "";
+    const default_mode: []const u8 = if (std.mem.eql(u8, node_type, "6") or (std.mem.eql(u8, node_type, "0") and std.mem.eql(u8, ss_obfs, "tls"))) "2" else "7";
+    try ensureHashDefaultField(arena, obj, "mode", default_mode);
     if (std.mem.eql(u8, node_type, "0")) {
         try ensureHashDefaultField(arena, obj, "ss_obfs", "0");
     } else if (std.mem.eql(u8, node_type, "1")) {
@@ -9831,7 +9854,7 @@ test "canonicalizeNodeLineForHashAlloc matches node-tool defaults and unpadded b
 
     // SSR parsed cache (unpadded 11-char base64 password for "12345678") vs DBus stored raw password
     const ssr_cache = "{\"type\":\"1\",\"_source\":\"subscribe\",\"name\":\"SSR1\",\"server\":\"1.2.3.4\",\"port\":\"443\",\"password\":\"MTIzNDU2Nzg\"}";
-    const ssr_local = "{\"_id\":\"11\",\"_b64_mode\":\"raw\",\"_source\":\"subscribe\",\"type\":\"1\",\"name\":\"SSR1\",\"server\":\"1.2.3.4\",\"port\":\"443\",\"password\":\"12345678\",\"rss_protocol\":\"origin\",\"rss_obfs\":\"plain\",\"mode\":\"2\"}";
+    const ssr_local = "{\"_id\":\"11\",\"_b64_mode\":\"raw\",\"_source\":\"subscribe\",\"type\":\"1\",\"name\":\"SSR1\",\"server\":\"1.2.3.4\",\"port\":\"443\",\"password\":\"12345678\",\"rss_protocol\":\"origin\",\"rss_obfs\":\"plain\",\"mode\":\"7\"}";
     const s1 = try canonicalizeNodeLineForHashAlloc(a, ssr_cache);
     defer a.free(s1);
     const s2 = try canonicalizeNodeLineForHashAlloc(a, ssr_local);
@@ -10096,4 +10119,33 @@ test "extract-dns parses proxy-server-nameserver-policy without mixing into defa
     try std.testing.expectEqualStrings("policy=+.special.example|https://resolver.example:8443/team/dns-query", policies[1]);
     try std.testing.expectEqualStrings("policy=exact.one.example|https://r2.example/custom", policies[2]);
     try std.testing.expectEqualStrings("policy=single.example|tls://dot.example:853", policies[3]);
+}
+
+test "default node mode is 7 (xray shunt) unless specified or unsupported protocol" {
+    const a = std.testing.allocator;
+    const sample =
+        \\vless://11111111-2222-3333-4444-555555555555@v.example:443?security=tls#VLESSNode
+        \\naive+https://u:p@n.example:443#NaiveNode
+        \\ss://YWVzLTI1Ni1nY206cGFzcw==@s.example:443?plugin=obfs-local%3Bobfs%3Dtls%3Bobfs-host%3Da.com#SSTlsNode
+        \\
+    ;
+    const opts_unspecified = Options{ .command = .parse_uri_lines, .format = .fancyss, .pkg_type = "full" };
+    var res = try parseSubscription(a, sample, opts_unspecified);
+    defer res.deinit(a);
+    try std.testing.expectEqual(@as(usize, 3), res.nodes.items.len);
+
+    const j0 = (try buildFancyssNodeJsonAlloc(a, res.nodes.items[0], opts_unspecified)).?;
+    defer a.free(j0);
+    const j1 = (try buildFancyssNodeJsonAlloc(a, res.nodes.items[1], opts_unspecified)).?;
+    defer a.free(j1);
+    const j2 = (try buildFancyssNodeJsonAlloc(a, res.nodes.items[2], opts_unspecified)).?;
+    defer a.free(j2);
+    try std.testing.expect(std.mem.indexOf(u8, j0, "\"mode\":\"7\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, j1, "\"mode\":\"2\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, j2, "\"mode\":\"2\"") != null);
+
+    const opts_explicit = Options{ .command = .parse_uri_lines, .format = .fancyss, .mode = "1", .pkg_type = "full" };
+    const j0_exp = (try buildFancyssNodeJsonAlloc(a, res.nodes.items[0], opts_explicit)).?;
+    defer a.free(j0_exp);
+    try std.testing.expect(std.mem.indexOf(u8, j0_exp, "\"mode\":\"1\"") != null);
 }

@@ -4,7 +4,7 @@ const c_regex = @cImport({
     @cInclude("regex.h");
 });
 
-const app_version = "0.1.43";
+const app_version = "0.1.44";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -247,6 +247,82 @@ const NormalizedNode = struct {
     }
 };
 
+const ClashKvEntry = struct {
+    key: []u8,
+    value: []u8,
+
+    fn deinit(self: *ClashKvEntry, allocator: std.mem.Allocator) void {
+        allocator.free(self.key);
+        allocator.free(self.value);
+    }
+};
+
+const ClashXhttpReuse = struct {
+    max_concurrency: ?[]u8 = null,
+    max_connections: ?[]u8 = null,
+    c_max_reuse_times: ?[]u8 = null,
+    h_max_request_times: ?[]u8 = null,
+    h_max_reusable_secs: ?[]u8 = null,
+    h_keep_alive_period: ?[]u8 = null,
+
+    fn hasAny(self: ClashXhttpReuse) bool {
+        return self.max_concurrency != null or
+            self.max_connections != null or
+            self.c_max_reuse_times != null or
+            self.h_max_request_times != null or
+            self.h_max_reusable_secs != null or
+            self.h_keep_alive_period != null;
+    }
+
+    fn deinit(self: *ClashXhttpReuse, allocator: std.mem.Allocator) void {
+        if (self.max_concurrency) |v| allocator.free(v);
+        if (self.max_connections) |v| allocator.free(v);
+        if (self.c_max_reuse_times) |v| allocator.free(v);
+        if (self.h_max_request_times) |v| allocator.free(v);
+        if (self.h_max_reusable_secs) |v| allocator.free(v);
+        if (self.h_keep_alive_period) |v| allocator.free(v);
+    }
+};
+
+const ClashXhttpDownload = struct {
+    present: bool = false,
+    server: ?[]u8 = null,
+    port_text: ?[]u8 = null,
+    path: ?[]u8 = null,
+    host: ?[]u8 = null,
+    tls: ?bool = null,
+    sni: ?[]u8 = null,
+    fingerprint: ?[]u8 = null,
+    cert_fingerprint: ?[]u8 = null,
+    alpn: ?[]u8 = null,
+    skip_cert_verify: ?bool = null,
+    reality_public_key: ?[]u8 = null,
+    reality_short_id: ?[]u8 = null,
+    reality_spider_x: ?[]u8 = null,
+    no_grpc_header: ?bool = null,
+    x_padding_bytes: ?[]u8 = null,
+    headers: std.ArrayList(ClashKvEntry) = .{},
+    reuse: ClashXhttpReuse = .{},
+
+    fn deinit(self: *ClashXhttpDownload, allocator: std.mem.Allocator) void {
+        if (self.server) |v| allocator.free(v);
+        if (self.port_text) |v| allocator.free(v);
+        if (self.path) |v| allocator.free(v);
+        if (self.host) |v| allocator.free(v);
+        if (self.sni) |v| allocator.free(v);
+        if (self.fingerprint) |v| allocator.free(v);
+        if (self.cert_fingerprint) |v| allocator.free(v);
+        if (self.alpn) |v| allocator.free(v);
+        if (self.reality_public_key) |v| allocator.free(v);
+        if (self.reality_short_id) |v| allocator.free(v);
+        if (self.reality_spider_x) |v| allocator.free(v);
+        if (self.x_padding_bytes) |v| allocator.free(v);
+        for (self.headers.items) |*entry| entry.deinit(allocator);
+        self.headers.deinit(allocator);
+        self.reuse.deinit(allocator);
+    }
+};
+
 const ClashProxy = struct {
     anytls_options: AnyTlsOptions = .{},
     invalid_anytls_option: bool = false,
@@ -285,6 +361,13 @@ const ClashProxy = struct {
     xhttp_path: ?[]u8 = null,
     xhttp_host: ?[]u8 = null,
     xhttp_mode: ?[]u8 = null,
+    xhttp_no_grpc_header: ?bool = null,
+    xhttp_x_padding_bytes: ?[]u8 = null,
+    xhttp_sc_max_each_post_bytes: ?[]u8 = null,
+    xhttp_sc_min_posts_interval_ms: ?[]u8 = null,
+    xhttp_headers: std.ArrayList(ClashKvEntry) = .{},
+    xhttp_reuse: ClashXhttpReuse = .{},
+    xhttp_download: ClashXhttpDownload = .{},
     reality_public_key: ?[]u8 = null,
     reality_short_id: ?[]u8 = null,
     fingerprint: ?[]u8 = null,
@@ -333,6 +416,13 @@ const ClashProxy = struct {
         if (self.xhttp_path) |v| allocator.free(v);
         if (self.xhttp_host) |v| allocator.free(v);
         if (self.xhttp_mode) |v| allocator.free(v);
+        if (self.xhttp_x_padding_bytes) |v| allocator.free(v);
+        if (self.xhttp_sc_max_each_post_bytes) |v| allocator.free(v);
+        if (self.xhttp_sc_min_posts_interval_ms) |v| allocator.free(v);
+        for (self.xhttp_headers.items) |*entry| entry.deinit(allocator);
+        self.xhttp_headers.deinit(allocator);
+        self.xhttp_reuse.deinit(allocator);
+        self.xhttp_download.deinit(allocator);
         if (self.reality_public_key) |v| allocator.free(v);
         if (self.reality_short_id) |v| allocator.free(v);
         if (self.fingerprint) |v| allocator.free(v);
@@ -2938,9 +3028,17 @@ const ClashSection = enum {
     http_headers,
     http_host_list,
     xhttp_opts,
+    xhttp_headers,
+    xhttp_reuse,
+    xhttp_download,
+    xhttp_download_headers,
+    xhttp_download_reality_opts,
+    xhttp_download_alpn_list,
+    xhttp_download_reuse,
     reality_opts,
     alpn_list,
     ss_opts,
+    ignored,
 };
 
 const ClashSectionFrame = struct {
@@ -3247,6 +3345,28 @@ fn applyClashHostOverrideToProxy(allocator: std.mem.Allocator, proxy: *ClashProx
     const new_server = try allocator.dupe(u8, target);
     allocator.free(orig_server);
     proxy.server = new_server;
+
+    if (proxy.xhttp_download.present) {
+        if (proxy.xhttp_download.server) |orig_dl_server| {
+            if (orig_dl_server.len > 0) {
+                if (lookupClashHostTarget(hosts, orig_dl_server)) |dl_target| {
+                    if (!stringEqualsIgnoreCase(dl_target, orig_dl_server)) {
+                        if (!isClashHostIpLiteral(orig_dl_server)) {
+                            const has_dl_sni = if (proxy.xhttp_download.sni) |v| v.len > 0 else false;
+                            const dl_tls_enabled = proxy.xhttp_download.tls orelse (proxy.tls orelse false);
+                            const dl_is_reality = proxy.xhttp_download.reality_public_key != null;
+                            if (!has_dl_sni and dl_tls_enabled and !dl_is_reality) {
+                                setOwnedOptionalString(allocator, &proxy.xhttp_download.sni, try allocator.dupe(u8, orig_dl_server));
+                            }
+                        }
+                        const new_dl_server = try allocator.dupe(u8, dl_target);
+                        allocator.free(orig_dl_server);
+                        proxy.xhttp_download.server = new_dl_server;
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn parseClashYamlIntoResult(allocator: std.mem.Allocator, content: []const u8, options: Options, result: *ParseResult) !void {
@@ -3341,7 +3461,7 @@ fn parseClashProxyBlock(allocator: std.mem.Allocator, lines: []const []const u8,
         }
     }
 
-    var stack: [4]ClashSectionFrame = undefined;
+    var stack: [8]ClashSectionFrame = undefined;
     var stack_len: usize = 0;
     var idx = start_idx + 1;
     while (idx < lines.len) {
@@ -3401,6 +3521,9 @@ fn parseClashProxyBlock(allocator: std.mem.Allocator, lines: []const []const u8,
                             stack[stack_len] = .{ .section = ns, .indent = indent };
                             stack_len += 1;
                         }
+                    } else if (stack_len < stack.len) {
+                        stack[stack_len] = .{ .section = .ignored, .indent = indent };
+                        stack_len += 1;
                     }
                     idx += 1;
                     continue;
@@ -3441,12 +3564,117 @@ fn parseClashProxyBlock(allocator: std.mem.Allocator, lines: []const []const u8,
                 try assignClashProxyScalar(allocator, proxy, .root, kv.key, kv.value);
                 idx += 1;
             },
-            .plugin_opts, .grpc_opts, .xhttp_opts, .reality_opts, .ss_opts => {
+            .plugin_opts, .grpc_opts, .reality_opts, .ss_opts, .xhttp_headers, .xhttp_reuse, .xhttp_download_headers, .xhttp_download_reality_opts, .xhttp_download_reuse => {
                 const kv = splitYamlKeyValue(trimmed) orelse {
                     idx += 1;
                     continue;
                 };
+                if (kv.value.len == 0) {
+                    if (stack_len < stack.len) {
+                        stack[stack_len] = .{ .section = .ignored, .indent = indent };
+                        stack_len += 1;
+                    }
+                    idx += 1;
+                    continue;
+                }
                 try assignClashProxyScalar(allocator, proxy, section, kv.key, kv.value);
+                idx += 1;
+            },
+            .xhttp_opts => {
+                const kv = splitYamlKeyValue(trimmed) orelse {
+                    idx += 1;
+                    continue;
+                };
+                if (kv.value.len == 0) {
+                    const next_sec: ClashSection = if (stringEqualsIgnoreCase(kv.key, "download-settings")) blk: {
+                        proxy.xhttp_download.present = true;
+                        break :blk .xhttp_download;
+                    } else if (stringEqualsIgnoreCase(kv.key, "headers"))
+                        .xhttp_headers
+                    else if (stringEqualsIgnoreCase(kv.key, "reuse-settings"))
+                        .xhttp_reuse
+                    else
+                        .ignored;
+                    if (stack_len < stack.len) {
+                        stack[stack_len] = .{ .section = next_sec, .indent = indent };
+                        stack_len += 1;
+                    }
+                    idx += 1;
+                    continue;
+                }
+                if (kv.value.len > 1 and kv.value[0] == '{' and kv.value[kv.value.len - 1] == '}') {
+                    if (stringEqualsIgnoreCase(kv.key, "download-settings")) {
+                        proxy.xhttp_download.present = true;
+                        try parseClashFlowMapIntoProxy(allocator, proxy, .xhttp_download, kv.value[1 .. kv.value.len - 1]);
+                        idx += 1;
+                        continue;
+                    } else if (stringEqualsIgnoreCase(kv.key, "headers")) {
+                        try parseClashFlowMapIntoProxy(allocator, proxy, .xhttp_headers, kv.value[1 .. kv.value.len - 1]);
+                        idx += 1;
+                        continue;
+                    } else if (stringEqualsIgnoreCase(kv.key, "reuse-settings")) {
+                        try parseClashFlowMapIntoProxy(allocator, proxy, .xhttp_reuse, kv.value[1 .. kv.value.len - 1]);
+                        idx += 1;
+                        continue;
+                    }
+                }
+                try assignClashProxyScalar(allocator, proxy, .xhttp_opts, kv.key, kv.value);
+                idx += 1;
+            },
+            .xhttp_download => {
+                const kv = splitYamlKeyValue(trimmed) orelse {
+                    idx += 1;
+                    continue;
+                };
+                if (kv.value.len == 0) {
+                    const next_sec: ClashSection = if (stringEqualsIgnoreCase(kv.key, "headers"))
+                        .xhttp_download_headers
+                    else if (stringEqualsIgnoreCase(kv.key, "reality-opts"))
+                        .xhttp_download_reality_opts
+                    else if (stringEqualsIgnoreCase(kv.key, "alpn"))
+                        .xhttp_download_alpn_list
+                    else if (stringEqualsIgnoreCase(kv.key, "reuse-settings"))
+                        .xhttp_download_reuse
+                    else
+                        .ignored;
+                    if (stack_len < stack.len) {
+                        stack[stack_len] = .{ .section = next_sec, .indent = indent };
+                        stack_len += 1;
+                    }
+                    idx += 1;
+                    continue;
+                }
+                if (kv.value.len > 1 and kv.value[0] == '{' and kv.value[kv.value.len - 1] == '}') {
+                    if (stringEqualsIgnoreCase(kv.key, "headers")) {
+                        try parseClashFlowMapIntoProxy(allocator, proxy, .xhttp_download_headers, kv.value[1 .. kv.value.len - 1]);
+                        idx += 1;
+                        continue;
+                    } else if (stringEqualsIgnoreCase(kv.key, "reality-opts")) {
+                        try parseClashFlowMapIntoProxy(allocator, proxy, .xhttp_download_reality_opts, kv.value[1 .. kv.value.len - 1]);
+                        idx += 1;
+                        continue;
+                    } else if (stringEqualsIgnoreCase(kv.key, "reuse-settings")) {
+                        try parseClashFlowMapIntoProxy(allocator, proxy, .xhttp_download_reuse, kv.value[1 .. kv.value.len - 1]);
+                        idx += 1;
+                        continue;
+                    }
+                }
+                if (stringEqualsIgnoreCase(kv.key, "alpn")) {
+                    try parseClashYamlAlpnIntoSlot(allocator, &proxy.xhttp_download.alpn, kv.value);
+                    idx += 1;
+                    continue;
+                }
+                try assignClashProxyScalar(allocator, proxy, .xhttp_download, kv.key, kv.value);
+                idx += 1;
+            },
+            .xhttp_download_alpn_list => {
+                if (std.mem.startsWith(u8, trimmed, "- ")) {
+                    const value = std.mem.trim(u8, trimmed[2..], " \t");
+                    try appendAlpnToSlot(allocator, &proxy.xhttp_download.alpn, value);
+                }
+                idx += 1;
+            },
+            .ignored => {
                 idx += 1;
             },
             .ws_opts => {
@@ -3740,8 +3968,29 @@ fn parseClashFlowMapIntoProxy(allocator: std.mem.Allocator, proxy: *ClashProxy, 
                 try parseClashFlowMapIntoProxy(allocator, proxy, .ws_headers, kv.value[1 .. kv.value.len - 1]);
             } else if (section == .http_opts and stringEqualsIgnoreCase(kv.key, "headers") and kv.value.len > 1 and kv.value[0] == '{' and kv.value[kv.value.len - 1] == '}') {
                 try parseClashFlowMapIntoProxy(allocator, proxy, .http_headers, kv.value[1 .. kv.value.len - 1]);
+            } else if (section == .xhttp_opts and kv.value.len > 1 and kv.value[0] == '{' and kv.value[kv.value.len - 1] == '}') {
+                if (stringEqualsIgnoreCase(kv.key, "download-settings")) {
+                    proxy.xhttp_download.present = true;
+                    try parseClashFlowMapIntoProxy(allocator, proxy, .xhttp_download, kv.value[1 .. kv.value.len - 1]);
+                } else if (stringEqualsIgnoreCase(kv.key, "headers")) {
+                    try parseClashFlowMapIntoProxy(allocator, proxy, .xhttp_headers, kv.value[1 .. kv.value.len - 1]);
+                } else if (stringEqualsIgnoreCase(kv.key, "reuse-settings")) {
+                    try parseClashFlowMapIntoProxy(allocator, proxy, .xhttp_reuse, kv.value[1 .. kv.value.len - 1]);
+                }
+            } else if (section == .xhttp_download and kv.value.len > 1 and kv.value[0] == '{' and kv.value[kv.value.len - 1] == '}') {
+                if (stringEqualsIgnoreCase(kv.key, "headers")) {
+                    try parseClashFlowMapIntoProxy(allocator, proxy, .xhttp_download_headers, kv.value[1 .. kv.value.len - 1]);
+                } else if (stringEqualsIgnoreCase(kv.key, "reality-opts")) {
+                    try parseClashFlowMapIntoProxy(allocator, proxy, .xhttp_download_reality_opts, kv.value[1 .. kv.value.len - 1]);
+                } else if (stringEqualsIgnoreCase(kv.key, "reuse-settings")) {
+                    try parseClashFlowMapIntoProxy(allocator, proxy, .xhttp_download_reuse, kv.value[1 .. kv.value.len - 1]);
+                }
             } else if (stringEqualsIgnoreCase(kv.key, "alpn")) {
-                try parseClashYamlAlpnValue(allocator, proxy, kv.value);
+                if (section == .xhttp_download) {
+                    try parseClashYamlAlpnIntoSlot(allocator, &proxy.xhttp_download.alpn, kv.value);
+                } else if (section == .root) {
+                    try parseClashYamlAlpnValue(allocator, proxy, kv.value);
+                }
             } else {
                 try assignClashProxyScalar(allocator, proxy, section, kv.key, kv.value);
             }
@@ -3750,7 +3999,7 @@ fn parseClashFlowMapIntoProxy(allocator: std.mem.Allocator, proxy: *ClashProxy, 
     }
 }
 
-fn parseClashYamlAlpnValue(allocator: std.mem.Allocator, proxy: *ClashProxy, raw_value: []const u8) !void {
+fn parseClashYamlAlpnIntoSlot(allocator: std.mem.Allocator, slot: *?[]u8, raw_value: []const u8) !void {
     const value = std.mem.trim(u8, raw_value, " \t");
     if (value.len >= 2 and value[0] == '[' and value[value.len - 1] == ']') {
         var start: usize = 1;
@@ -3781,12 +4030,16 @@ fn parseClashYamlAlpnValue(allocator: std.mem.Allocator, proxy: *ClashProxy, raw
                 if (in_single or in_double or ch != ',') continue;
             }
             const segment = std.mem.trim(u8, value[start..idx], " \t");
-            if (segment.len > 0) try appendClashProxyAlpn(allocator, proxy, segment);
+            if (segment.len > 0) try appendAlpnToSlot(allocator, slot, segment);
             start = idx + 1;
         }
         return;
     }
-    try appendClashProxyAlpn(allocator, proxy, value);
+    try appendAlpnToSlot(allocator, slot, value);
+}
+
+fn parseClashYamlAlpnValue(allocator: std.mem.Allocator, proxy: *ClashProxy, raw_value: []const u8) !void {
+    return parseClashYamlAlpnIntoSlot(allocator, &proxy.alpn, raw_value);
 }
 
 fn yamlScalarBool(value: []const u8) ?bool {
@@ -3898,18 +4151,71 @@ fn setOwnedOptionalString(allocator: std.mem.Allocator, slot: *?[]u8, owned: []u
     slot.* = owned;
 }
 
-fn appendClashProxyAlpn(allocator: std.mem.Allocator, proxy: *ClashProxy, raw_value: []const u8) !void {
+fn appendAlpnToSlot(allocator: std.mem.Allocator, slot: *?[]u8, raw_value: []const u8) !void {
     const value = try yamlUnquoteAlloc(allocator, raw_value);
     errdefer allocator.free(value);
-    if (value.len == 0) return;
-    if (proxy.alpn) |old| {
+    if (value.len == 0) {
+        allocator.free(value);
+        return;
+    }
+    if (slot.*) |old| {
         const joined = try std.fmt.allocPrint(allocator, "{s},{s}", .{ old, value });
         allocator.free(old);
         allocator.free(value);
-        proxy.alpn = joined;
+        slot.* = joined;
     } else {
-        proxy.alpn = value;
+        slot.* = value;
     }
+}
+
+fn appendClashProxyAlpn(allocator: std.mem.Allocator, proxy: *ClashProxy, raw_value: []const u8) !void {
+    return appendAlpnToSlot(allocator, &proxy.alpn, raw_value);
+}
+
+fn upsertClashKvEntry(allocator: std.mem.Allocator, list: *std.ArrayList(ClashKvEntry), raw_key: []const u8, owned_value: []u8) !void {
+    const clean_key = std.mem.trim(u8, raw_key, " \t");
+    if (clean_key.len == 0) {
+        allocator.free(owned_value);
+        return;
+    }
+    for (list.items) |*entry| {
+        if (stringEqualsIgnoreCase(entry.key, clean_key)) {
+            allocator.free(entry.value);
+            entry.value = owned_value;
+            return;
+        }
+    }
+    const key_dup = try allocator.dupe(u8, clean_key);
+    errdefer allocator.free(key_dup);
+    try list.append(allocator, .{ .key = key_dup, .value = owned_value });
+}
+
+fn assignClashXhttpReuseField(allocator: std.mem.Allocator, reuse: *ClashXhttpReuse, key: []const u8, value: []u8) bool {
+    if (stringEqualsIgnoreCase(key, "max-concurrency") or stringEqualsIgnoreCase(key, "maxConcurrency")) {
+        setOwnedOptionalString(allocator, &reuse.max_concurrency, value);
+        return true;
+    }
+    if (stringEqualsIgnoreCase(key, "max-connections") or stringEqualsIgnoreCase(key, "maxConnections")) {
+        setOwnedOptionalString(allocator, &reuse.max_connections, value);
+        return true;
+    }
+    if (stringEqualsIgnoreCase(key, "c-max-reuse-times") or stringEqualsIgnoreCase(key, "cMaxReuseTimes")) {
+        setOwnedOptionalString(allocator, &reuse.c_max_reuse_times, value);
+        return true;
+    }
+    if (stringEqualsIgnoreCase(key, "h-max-request-times") or stringEqualsIgnoreCase(key, "hMaxRequestTimes")) {
+        setOwnedOptionalString(allocator, &reuse.h_max_request_times, value);
+        return true;
+    }
+    if (stringEqualsIgnoreCase(key, "h-max-reusable-secs") or stringEqualsIgnoreCase(key, "hMaxReusableSecs")) {
+        setOwnedOptionalString(allocator, &reuse.h_max_reusable_secs, value);
+        return true;
+    }
+    if (stringEqualsIgnoreCase(key, "h-keep-alive-period") or stringEqualsIgnoreCase(key, "hKeepAlivePeriod")) {
+        setOwnedOptionalString(allocator, &reuse.h_keep_alive_period, value);
+        return true;
+    }
+    return false;
 }
 
 fn extractFirstYamlScalarAlloc(allocator: std.mem.Allocator, raw_value: []const u8) ![]u8 {
@@ -4177,6 +4483,115 @@ fn assignClashProxyScalar(allocator: std.mem.Allocator, proxy: *ClashProxy, sect
                 setOwnedOptionalString(allocator, &proxy.xhttp_mode, value);
                 return;
             }
+            if (stringEqualsIgnoreCase(key, "no-grpc-header") or stringEqualsIgnoreCase(key, "noGRPCHeader")) {
+                proxy.xhttp_no_grpc_header = yamlScalarBool(value);
+                allocator.free(value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "x-padding-bytes") or stringEqualsIgnoreCase(key, "xPaddingBytes")) {
+                setOwnedOptionalString(allocator, &proxy.xhttp_x_padding_bytes, value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "sc-max-each-post-bytes") or stringEqualsIgnoreCase(key, "scMaxEachPostBytes")) {
+                setOwnedOptionalString(allocator, &proxy.xhttp_sc_max_each_post_bytes, value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "sc-min-posts-interval-ms") or stringEqualsIgnoreCase(key, "scMinPostsIntervalMs")) {
+                setOwnedOptionalString(allocator, &proxy.xhttp_sc_min_posts_interval_ms, value);
+                return;
+            }
+        },
+        .xhttp_headers => {
+            try upsertClashKvEntry(allocator, &proxy.xhttp_headers, key, value);
+            return;
+        },
+        .xhttp_reuse => {
+            if (assignClashXhttpReuseField(allocator, &proxy.xhttp_reuse, key, value)) return;
+        },
+        .xhttp_download => {
+            proxy.xhttp_download.present = true;
+            if (stringEqualsIgnoreCase(key, "server") or stringEqualsIgnoreCase(key, "address")) {
+                setOwnedOptionalString(allocator, &proxy.xhttp_download.server, value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "port")) {
+                setOwnedOptionalString(allocator, &proxy.xhttp_download.port_text, value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "path")) {
+                setOwnedOptionalString(allocator, &proxy.xhttp_download.path, value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "host")) {
+                setOwnedOptionalString(allocator, &proxy.xhttp_download.host, value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "tls")) {
+                proxy.xhttp_download.tls = yamlScalarBool(value);
+                allocator.free(value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "sni") or stringEqualsIgnoreCase(key, "servername") or stringEqualsIgnoreCase(key, "server-name")) {
+                setOwnedOptionalString(allocator, &proxy.xhttp_download.sni, value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "client-fingerprint")) {
+                setOwnedOptionalString(allocator, &proxy.xhttp_download.fingerprint, value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "fingerprint")) {
+                if (looksLikeCertPinFingerprint(value)) {
+                    setOwnedOptionalString(allocator, &proxy.xhttp_download.cert_fingerprint, value);
+                } else if (proxy.xhttp_download.fingerprint == null) {
+                    setOwnedOptionalString(allocator, &proxy.xhttp_download.fingerprint, value);
+                } else {
+                    allocator.free(value);
+                }
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "skip-cert-verify")) {
+                proxy.xhttp_download.skip_cert_verify = yamlScalarBool(value);
+                allocator.free(value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "alpn")) {
+                try appendAlpnToSlot(allocator, &proxy.xhttp_download.alpn, value);
+                allocator.free(value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "no-grpc-header") or stringEqualsIgnoreCase(key, "noGRPCHeader")) {
+                proxy.xhttp_download.no_grpc_header = yamlScalarBool(value);
+                allocator.free(value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "x-padding-bytes") or stringEqualsIgnoreCase(key, "xPaddingBytes")) {
+                setOwnedOptionalString(allocator, &proxy.xhttp_download.x_padding_bytes, value);
+                return;
+            }
+        },
+        .xhttp_download_headers => {
+            proxy.xhttp_download.present = true;
+            try upsertClashKvEntry(allocator, &proxy.xhttp_download.headers, key, value);
+            return;
+        },
+        .xhttp_download_reality_opts => {
+            proxy.xhttp_download.present = true;
+            if (stringEqualsIgnoreCase(key, "public-key")) {
+                setOwnedOptionalString(allocator, &proxy.xhttp_download.reality_public_key, value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "short-id")) {
+                setOwnedOptionalString(allocator, &proxy.xhttp_download.reality_short_id, value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "spider-x")) {
+                setOwnedOptionalString(allocator, &proxy.xhttp_download.reality_spider_x, value);
+                return;
+            }
+        },
+        .xhttp_download_reuse => {
+            proxy.xhttp_download.present = true;
+            if (assignClashXhttpReuseField(allocator, &proxy.xhttp_download.reuse, key, value)) return;
         },
         .reality_opts => {
             if (stringEqualsIgnoreCase(key, "public-key")) {
@@ -4193,6 +4608,12 @@ fn assignClashProxyScalar(allocator: std.mem.Allocator, proxy: *ClashProxy, sect
             allocator.free(value);
             return;
         },
+        .xhttp_download_alpn_list => {
+            proxy.xhttp_download.present = true;
+            try appendAlpnToSlot(allocator, &proxy.xhttp_download.alpn, value);
+            allocator.free(value);
+            return;
+        },
         .ss_opts => {
             if (stringEqualsIgnoreCase(key, "enabled")) {
                 proxy.ss_opts_enabled = yamlScalarBool(value);
@@ -4200,7 +4621,7 @@ fn assignClashProxyScalar(allocator: std.mem.Allocator, proxy: *ClashProxy, sect
                 return;
             }
         },
-        .h2_host_list, .http_path_list, .http_host_list => {},
+        .h2_host_list, .http_path_list, .http_host_list, .ignored => {},
     }
 
     allocator.free(value);
@@ -4213,7 +4634,196 @@ fn stripSsrCompatibleSuffix(text: []const u8) []const u8 {
     return text;
 }
 
-fn applyClashTransportFields(allocator: std.mem.Allocator, proxy: ClashProxy, node: *NormalizedNode) !void {
+fn writeJsonIntOrStringField(writer: anytype, first: *bool, key: []const u8, raw_value: ?[]const u8) !void {
+    const raw = raw_value orelse return;
+    const trimmed = std.mem.trim(u8, raw, " \t");
+    if (trimmed.len == 0) return;
+    try jsonFieldSeparator(writer, first);
+    try writeJsonString(writer, key);
+    try writer.writeByte(':');
+    if (std.fmt.parseInt(i64, trimmed, 10)) |num| {
+        try writer.print("{d}", .{num});
+    } else |_| {
+        try writeJsonString(writer, trimmed);
+    }
+}
+
+fn writeClashXhttpHeadersField(writer: anytype, first: *bool, entries: []const ClashKvEntry) !void {
+    if (entries.len == 0) return;
+    try jsonFieldSeparator(writer, first);
+    try writer.writeAll("\"headers\":{");
+    var hfirst = true;
+    for (entries) |entry| {
+        try jsonFieldString(writer, &hfirst, entry.key, entry.value);
+    }
+    try writer.writeByte('}');
+}
+
+fn writeClashXhttpReuseField(writer: anytype, first: *bool, reuse: ClashXhttpReuse) !void {
+    if (!reuse.hasAny()) return;
+    try jsonFieldSeparator(writer, first);
+    try writer.writeAll("\"xmux\":{");
+    var xfirst = true;
+    try writeJsonIntOrStringField(writer, &xfirst, "maxConcurrency", reuse.max_concurrency);
+    try writeJsonIntOrStringField(writer, &xfirst, "maxConnections", reuse.max_connections);
+    try writeJsonIntOrStringField(writer, &xfirst, "cMaxReuseTimes", reuse.c_max_reuse_times);
+    try writeJsonIntOrStringField(writer, &xfirst, "hMaxRequestTimes", reuse.h_max_request_times);
+    try writeJsonIntOrStringField(writer, &xfirst, "hMaxReusableSecs", reuse.h_max_reusable_secs);
+    try writeJsonIntOrStringField(writer, &xfirst, "hKeepAlivePeriod", reuse.h_keep_alive_period);
+    try writer.writeByte('}');
+}
+
+fn writeAlpnArrayField(writer: anytype, first: *bool, raw_alpn: ?[]const u8) !void {
+    const alpn = raw_alpn orelse return;
+    var has_item = false;
+    var probe = std.mem.splitScalar(u8, alpn, ',');
+    while (probe.next()) |part| {
+        if (std.mem.trim(u8, part, " \t").len > 0) {
+            has_item = true;
+            break;
+        }
+    }
+    if (!has_item) return;
+    try jsonFieldSeparator(writer, first);
+    try writer.writeAll("\"alpn\":[");
+    var afirst = true;
+    var it = std.mem.splitScalar(u8, alpn, ',');
+    while (it.next()) |part| {
+        const clean = std.mem.trim(u8, part, " \t");
+        if (clean.len == 0) continue;
+        if (!afirst) try writer.writeByte(',');
+        afirst = false;
+        try writeJsonString(writer, clean);
+    }
+    try writer.writeByte(']');
+}
+
+fn buildClashXhttpExtraAlloc(allocator: std.mem.Allocator, proxy: ClashProxy, options: Options) !?[]u8 {
+    const dl = proxy.xhttp_download;
+    const has_extra = dl.present or
+        proxy.xhttp_headers.items.len > 0 or
+        proxy.xhttp_no_grpc_header != null or
+        proxy.xhttp_x_padding_bytes != null or
+        proxy.xhttp_sc_max_each_post_bytes != null or
+        proxy.xhttp_sc_min_posts_interval_ms != null or
+        proxy.xhttp_reuse.hasAny();
+    if (!has_extra) return null;
+
+    var buf = std.ArrayList(u8){};
+    defer buf.deinit(allocator);
+    const writer = buf.writer(allocator);
+
+    try writer.writeByte('{');
+    var first = true;
+    try writeClashXhttpHeadersField(writer, &first, proxy.xhttp_headers.items);
+    if (proxy.xhttp_no_grpc_header) |v| {
+        try jsonFieldOptionalBool(writer, &first, "noGRPCHeader", v);
+    }
+    try jsonFieldMaybeString(writer, &first, "xPaddingBytes", proxy.xhttp_x_padding_bytes);
+    try writeJsonIntOrStringField(writer, &first, "scMaxEachPostBytes", proxy.xhttp_sc_max_each_post_bytes);
+    try writeJsonIntOrStringField(writer, &first, "scMinPostsIntervalMs", proxy.xhttp_sc_min_posts_interval_ms);
+    try writeClashXhttpReuseField(writer, &first, proxy.xhttp_reuse);
+
+    if (dl.present) {
+        const dl_server = dl.server orelse proxy.server orelse "";
+        const dl_port_text = dl.port_text orelse proxy.port_text orelse "443";
+        const dl_port = std.fmt.parseInt(u16, dl_port_text, 10) catch return error.InvalidUri;
+        if (dl_server.len == 0 or dl_port == 0) return error.InvalidUri;
+
+        const dl_is_reality = dl.reality_public_key != null or (dl.tls == null and proxy.reality_public_key != null);
+        const dl_is_tls = !dl_is_reality and (dl.tls orelse (proxy.tls orelse false));
+        const dl_security: []const u8 = if (dl_is_reality) "reality" else if (dl_is_tls) "tls" else "none";
+
+        try jsonFieldSeparator(writer, &first);
+        try writer.writeAll("\"downloadSettings\":{");
+        var dfirst = true;
+        try jsonFieldString(writer, &dfirst, "address", dl_server);
+        try jsonFieldSeparator(writer, &dfirst);
+        try writer.print("\"port\":{d}", .{dl_port});
+        try jsonFieldString(writer, &dfirst, "network", "xhttp");
+        try jsonFieldString(writer, &dfirst, "security", dl_security);
+
+        if (dl_is_reality) {
+            const r_sni = dl.sni orelse (if (dl.server == null) proxy.sni else null);
+            const r_fp = dl.fingerprint orelse proxy.fingerprint;
+            const r_pk = dl.reality_public_key orelse proxy.reality_public_key;
+            const r_sid = dl.reality_short_id orelse proxy.reality_short_id;
+            try jsonFieldSeparator(writer, &dfirst);
+            try writer.writeAll("\"realitySettings\":{");
+            var rfirst = true;
+            try jsonFieldMaybeString(writer, &rfirst, "serverName", r_sni);
+            try jsonFieldMaybeString(writer, &rfirst, "fingerprint", r_fp);
+            try jsonFieldMaybeString(writer, &rfirst, "publicKey", r_pk);
+            try jsonFieldMaybeString(writer, &rfirst, "shortId", r_sid);
+            try jsonFieldMaybeString(writer, &rfirst, "spiderX", dl.reality_spider_x);
+            try writer.writeByte('}');
+        } else if (dl_is_tls) {
+            const t_sni = dl.sni orelse (if (dl.server == null) proxy.sni else null);
+            const t_fp = dl.fingerprint orelse proxy.fingerprint;
+            const t_alpn = dl.alpn orelse proxy.alpn;
+            const raw_dl_ai: ?bool = if (dl.cert_fingerprint != null)
+                true
+            else if (dl.skip_cert_verify != null)
+                dl.skip_cert_verify
+            else if (dl.server == null)
+                (if (proxy.cert_fingerprint != null) true else proxy.skip_cert_verify)
+            else
+                null;
+            const dl_ai = if (options.force_secure)
+                false
+            else if (options.sub_ai_force)
+                true
+            else
+                (raw_dl_ai orelse false);
+
+            var tls_buf = std.ArrayList(u8){};
+            defer tls_buf.deinit(allocator);
+            const tw = tls_buf.writer(allocator);
+            var tfirst = true;
+            try jsonFieldMaybeString(tw, &tfirst, "serverName", t_sni);
+            try jsonFieldMaybeString(tw, &tfirst, "fingerprint", t_fp);
+            try writeAlpnArrayField(tw, &tfirst, t_alpn);
+            if (dl_ai) {
+                try jsonFieldOptionalBool(tw, &tfirst, "allowInsecure", true);
+            }
+            if (tls_buf.items.len > 0) {
+                try jsonFieldSeparator(writer, &dfirst);
+                try writer.writeAll("\"tlsSettings\":{");
+                try writer.writeAll(tls_buf.items);
+                try writer.writeByte('}');
+            }
+        }
+
+        const x_path = dl.path orelse proxy.xhttp_path;
+        const x_host = dl.host orelse proxy.xhttp_host;
+        var xh_buf = std.ArrayList(u8){};
+        defer xh_buf.deinit(allocator);
+        const xw = xh_buf.writer(allocator);
+        var xhfirst = true;
+        try jsonFieldMaybeString(xw, &xhfirst, "path", x_path);
+        try jsonFieldMaybeString(xw, &xhfirst, "host", x_host);
+        try writeClashXhttpHeadersField(xw, &xhfirst, dl.headers.items);
+        if (dl.no_grpc_header) |v| {
+            try jsonFieldOptionalBool(xw, &xhfirst, "noGRPCHeader", v);
+        }
+        try jsonFieldMaybeString(xw, &xhfirst, "xPaddingBytes", dl.x_padding_bytes);
+        try writeClashXhttpReuseField(xw, &xhfirst, dl.reuse);
+        if (xh_buf.items.len > 0) {
+            try jsonFieldSeparator(writer, &dfirst);
+            try writer.writeAll("\"xhttpSettings\":{");
+            try writer.writeAll(xh_buf.items);
+            try writer.writeByte('}');
+        }
+
+        try writer.writeByte('}');
+    }
+
+    try writer.writeByte('}');
+    if (buf.items.len <= 2) return null;
+    return try buf.toOwnedSlice(allocator);
+}
+
+fn applyClashTransportFields(allocator: std.mem.Allocator, proxy: ClashProxy, options: Options, node: *NormalizedNode) !void {
     const raw_net = proxy.network orelse "tcp";
     if (stringEqualsIgnoreCase(raw_net, "tcp") or stringEqualsIgnoreCase(raw_net, "raw")) {
         node.network = try allocator.dupe(u8, "tcp");
@@ -4243,6 +4853,9 @@ fn applyClashTransportFields(allocator: std.mem.Allocator, proxy: ClashProxy, no
         if (proxy.xhttp_path) |v| node.path = try allocator.dupe(u8, v);
         if (proxy.xhttp_host) |v| node.host = try allocator.dupe(u8, v);
         if (proxy.xhttp_mode) |v| node.transport_mode = try allocator.dupe(u8, v);
+        if (try buildClashXhttpExtraAlloc(allocator, proxy, options)) |extra_json| {
+            node.xhttp_extra = extra_json;
+        }
     } else {
         return error.UnsupportedScheme;
     }
@@ -4335,7 +4948,7 @@ fn clashProxyToNormalizedNode(allocator: std.mem.Allocator, proxy: ClashProxy, o
         node.uuid = try allocator.dupe(u8, uuid);
         node.method = try allocator.dupe(u8, proxy.cipher orelse "auto");
         node.protocol_param = try allocator.dupe(u8, proxy.alter_id orelse "0");
-        try applyClashTransportFields(allocator, proxy, &node);
+        try applyClashTransportFields(allocator, proxy, options, &node);
         node.security = try allocator.dupe(u8, if (proxy.tls orelse false) "tls" else "none");
         if (proxy.sni) |v| node.sni = try allocator.dupe(u8, v);
         if (proxy.fingerprint) |v| node.fingerprint = try allocator.dupe(u8, v);
@@ -4358,7 +4971,7 @@ fn clashProxyToNormalizedNode(allocator: std.mem.Allocator, proxy: ClashProxy, o
         if (proxy.flow) |v| {
             if (v.len > 0) node.flow = try allocator.dupe(u8, v);
         }
-        try applyClashTransportFields(allocator, proxy, &node);
+        try applyClashTransportFields(allocator, proxy, options, &node);
         if (proxy.reality_public_key) |pk| {
             node.security = try allocator.dupe(u8, "reality");
             node.public_key = try allocator.dupe(u8, pk);
@@ -7462,6 +8075,13 @@ fn checkXrayRetiredNodeAlloc(allocator: std.mem.Allocator, obj: std.json.ObjectM
                 return .{ .warn_reason = try allocator.dupe(u8, "开启了已移除的跳过证书验证 (allowInsecure)。Xray-core 新版本已于 2026-06-01 彻底移除该不安全参数（此为 Xray-core 上游安全策略，并非 fancyss 插件故障）；请取消勾选“跳过证书验证 (AllowInsecure)”，升级服务端使用正规证书，或改用 pinnedPeerCertSha256 / verifyPeerCertByName") };
             }
         }
+        if (std.mem.eql(u8, net, "xhttp")) {
+            const xextra = try jsonFieldToTextAlloc(allocator, obj, "xray_xhttp_extra");
+            defer allocator.free(xextra);
+            if (xextra.len > 0 and containsAllowInsecureTrue(xextra)) {
+                return .{ .warn_reason = try allocator.dupe(u8, "xhttp extra / downloadSettings 中开启了已移除的跳过证书验证 (allowInsecure)。Xray-core 新版本已于 2026-06-01 彻底移除该不安全参数（此为 Xray-core 上游安全策略，并非 fancyss 插件故障）；请在订阅中开启「强制安全」或移除 downloadSettings.tlsSettings.allowInsecure") };
+            }
+        }
     } else if (is_v2 and std.mem.eql(u8, sec, "tls")) {
         const ai = try jsonFieldToTextAlloc(allocator, obj, ai_key);
         defer allocator.free(ai);
@@ -8993,4 +9613,178 @@ test "force_secure overrides allowInsecure to false across all protocols and win
             try std.testing.expectEqual(false, relay.get("skip_cert_verify").?.bool);
         }
     }
+}
+
+test "clash yaml vless xhttp download-settings preserves uplink and emits xray_xhttp_extra (#33975)" {
+    const a = std.testing.allocator;
+    const sample =
+        \\proxies:
+        \\  - name: xhttp-test
+        \\    type: vless
+        \\    server: up.example
+        \\    port: 443
+        \\    uuid: 11111111-2222-4333-8444-555555555555
+        \\    tls: true
+        \\    servername: up.example
+        \\    network: xhttp
+        \\    xhttp-opts:
+        \\      mode: packet-up
+        \\      path: /up
+        \\      host: up.example
+        \\      download-settings:
+        \\        server: down.example
+        \\        port: 8443
+        \\        tls: true
+        \\        servername: down.example
+        \\        path: /down
+        \\        host: down.example
+        \\  - name: xhttp-inline
+        \\    type: vless
+        \\    server: up2.example
+        \\    port: 443
+        \\    uuid: 11111111-2222-4333-8444-555555555555
+        \\    tls: true
+        \\    servername: up2.example
+        \\    network: xhttp
+        \\    xhttp-opts: { mode: stream-up, path: /u2, host: up2.example, headers: { User-Agent: MyUA }, reuse-settings: { max-concurrency: "16-32", h-keep-alive-period: 30 }, download-settings: { server: down2.example, port: 8443, tls: true, servername: down2.example, path: /d2, host: down2.example, alpn: [h2, http/1.1], client-fingerprint: chrome } }
+        \\  - name: xhttp-reality-dl
+        \\    type: vless
+        \\    server: up3.example
+        \\    port: 443
+        \\    uuid: 11111111-2222-4333-8444-555555555555
+        \\    tls: true
+        \\    servername: up3.example
+        \\    network: xhttp
+        \\    xhttp-opts:
+        \\      mode: packet-up
+        \\      path: /u3
+        \\      host: up3.example
+        \\      unknown-nested:
+        \\        host: evil.example
+        \\        path: /evil
+        \\      download-settings:
+        \\        server: down3.example
+        \\        port: 9443
+        \\        servername: www.microsoft.com
+        \\        client-fingerprint: firefox
+        \\        path: /d3
+        \\        reality-opts:
+        \\          public-key: pubkey123
+        \\          short-id: abcd
+        \\
+    ;
+    const opts = Options{
+        .command = .parse_uri_lines,
+        .format = .fancyss,
+        .mode = "7",
+        .pkg_type = "full",
+    };
+    var res = try parseSubscription(a, sample, opts);
+    defer res.deinit(a);
+    try std.testing.expectEqual(@as(usize, 3), res.nodes.items.len);
+
+    // 1. Exact issue #33975 minimal repro
+    const line1 = (try buildFancyssNodeJsonAlloc(a, res.nodes.items[0], opts)).?;
+    defer a.free(line1);
+    var p1 = try std.json.parseFromSlice(std.json.Value, a, line1, .{});
+    defer p1.deinit();
+    const o1 = p1.value.object;
+    try std.testing.expectEqualStrings("up.example", o1.get("server").?.string);
+    try std.testing.expectEqualStrings("443", o1.get("port").?.string);
+    try std.testing.expectEqualStrings("up.example", o1.get("xray_network_host").?.string);
+    try std.testing.expectEqualStrings("/up", o1.get("xray_network_path").?.string);
+    try std.testing.expectEqualStrings("packet-up", o1.get("xray_xhttp_mode").?.string);
+    const extra1_str = o1.get("xray_xhttp_extra").?.string;
+    var ex1 = try std.json.parseFromSlice(std.json.Value, a, extra1_str, .{});
+    defer ex1.deinit();
+    const dl1 = ex1.value.object.get("downloadSettings").?.object;
+    try std.testing.expectEqualStrings("down.example", dl1.get("address").?.string);
+    try std.testing.expectEqual(@as(i64, 8443), dl1.get("port").?.integer);
+    try std.testing.expectEqualStrings("xhttp", dl1.get("network").?.string);
+    try std.testing.expectEqualStrings("tls", dl1.get("security").?.string);
+    try std.testing.expectEqualStrings("down.example", dl1.get("tlsSettings").?.object.get("serverName").?.string);
+    try std.testing.expectEqualStrings("/down", dl1.get("xhttpSettings").?.object.get("path").?.string);
+    try std.testing.expectEqualStrings("down.example", dl1.get("xhttpSettings").?.object.get("host").?.string);
+
+    // 2. Inline flow map with headers + reuse-settings + download-settings
+    const line2 = (try buildFancyssNodeJsonAlloc(a, res.nodes.items[1], opts)).?;
+    defer a.free(line2);
+    var p2 = try std.json.parseFromSlice(std.json.Value, a, line2, .{});
+    defer p2.deinit();
+    const o2 = p2.value.object;
+    try std.testing.expectEqualStrings("up2.example", o2.get("xray_network_host").?.string);
+    try std.testing.expectEqualStrings("/u2", o2.get("xray_network_path").?.string);
+    var ex2 = try std.json.parseFromSlice(std.json.Value, a, o2.get("xray_xhttp_extra").?.string, .{});
+    defer ex2.deinit();
+    try std.testing.expectEqualStrings("MyUA", ex2.value.object.get("headers").?.object.get("User-Agent").?.string);
+    try std.testing.expectEqualStrings("16-32", ex2.value.object.get("xmux").?.object.get("maxConcurrency").?.string);
+    try std.testing.expectEqual(@as(i64, 30), ex2.value.object.get("xmux").?.object.get("hKeepAlivePeriod").?.integer);
+    const dl2 = ex2.value.object.get("downloadSettings").?.object;
+    try std.testing.expectEqualStrings("down2.example", dl2.get("address").?.string);
+    try std.testing.expectEqualStrings("chrome", dl2.get("tlsSettings").?.object.get("fingerprint").?.string);
+    try std.testing.expectEqual(@as(usize, 2), dl2.get("tlsSettings").?.object.get("alpn").?.array.items.len);
+
+    // 3. REALITY download-settings + unknown nested section does NOT overwrite uplink host/path
+    const line3 = (try buildFancyssNodeJsonAlloc(a, res.nodes.items[2], opts)).?;
+    defer a.free(line3);
+    var p3 = try std.json.parseFromSlice(std.json.Value, a, line3, .{});
+    defer p3.deinit();
+    const o3 = p3.value.object;
+    try std.testing.expectEqualStrings("up3.example", o3.get("xray_network_host").?.string);
+    try std.testing.expectEqualStrings("/u3", o3.get("xray_network_path").?.string);
+    var ex3 = try std.json.parseFromSlice(std.json.Value, a, o3.get("xray_xhttp_extra").?.string, .{});
+    defer ex3.deinit();
+    const dl3 = ex3.value.object.get("downloadSettings").?.object;
+    try std.testing.expectEqualStrings("reality", dl3.get("security").?.string);
+    try std.testing.expectEqualStrings("pubkey123", dl3.get("realitySettings").?.object.get("publicKey").?.string);
+    try std.testing.expectEqualStrings("abcd", dl3.get("realitySettings").?.object.get("shortId").?.string);
+    try std.testing.expectEqualStrings("up3.example", dl3.get("xhttpSettings").?.object.get("host").?.string);
+    try std.testing.expectEqualStrings("/d3", dl3.get("xhttpSettings").?.object.get("path").?.string);
+}
+
+test "clash yaml xhttp download-settings respects force_secure and filter-xray-retired" {
+    const a = std.testing.allocator;
+    const sample =
+        \\proxies:
+        \\  - name: xhttp-ai-dl
+        \\    type: vless
+        \\    server: up.example
+        \\    port: 443
+        \\    uuid: 11111111-2222-4333-8444-555555555555
+        \\    tls: true
+        \\    servername: up.example
+        \\    network: xhttp
+        \\    xhttp-opts:
+        \\      mode: packet-up
+        \\      path: /up
+        \\      download-settings:
+        \\        server: down.example
+        \\        port: 8443
+        \\        tls: true
+        \\        skip-cert-verify: true
+        \\        servername: down.example
+        \\        path: /down
+        \\
+    ;
+    const opts_default = Options{ .command = .parse_uri_lines, .format = .fancyss, .mode = "7", .pkg_type = "full" };
+    var res1 = try parseSubscription(a, sample, opts_default);
+    defer res1.deinit(a);
+    const line1 = (try buildFancyssNodeJsonAlloc(a, res1.nodes.items[0], opts_default)).?;
+    defer a.free(line1);
+    var p1 = try std.json.parseFromSlice(std.json.Value, a, line1, .{});
+    defer p1.deinit();
+    var chk1 = try checkXrayRetiredNodeAlloc(a, p1.value.object);
+    defer chk1.deinit(a);
+    try std.testing.expect(chk1.warn_reason != null);
+
+    const opts_secure = Options{ .command = .parse_uri_lines, .format = .fancyss, .mode = "7", .pkg_type = "full", .force_secure = true };
+    var res2 = try parseSubscription(a, sample, opts_secure);
+    defer res2.deinit(a);
+    const line2 = (try buildFancyssNodeJsonAlloc(a, res2.nodes.items[0], opts_secure)).?;
+    defer a.free(line2);
+    var p2 = try std.json.parseFromSlice(std.json.Value, a, line2, .{});
+    defer p2.deinit();
+    var chk2 = try checkXrayRetiredNodeAlloc(a, p2.value.object);
+    defer chk2.deinit(a);
+    try std.testing.expect(chk2.warn_reason == null and chk2.hard_reason == null);
 }

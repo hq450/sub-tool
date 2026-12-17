@@ -4,7 +4,7 @@ const c_regex = @cImport({
     @cInclude("regex.h");
 });
 
-const app_version = "0.1.47";
+const app_version = "0.1.48";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {

@@ -4,7 +4,7 @@ const c_regex = @cImport({
     @cInclude("regex.h");
 });
 
-const app_version = "0.1.46";
+const app_version = "0.1.47";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -296,6 +296,7 @@ const ClashXhttpDownload = struct {
     cert_fingerprint: ?[]u8 = null,
     alpn: ?[]u8 = null,
     skip_cert_verify: ?bool = null,
+    reality_opts_present: bool = false,
     reality_public_key: ?[]u8 = null,
     reality_short_id: ?[]u8 = null,
     reality_spider_x: ?[]u8 = null,
@@ -3373,9 +3374,13 @@ fn applyClashHostOverrideToProxy(allocator: std.mem.Allocator, proxy: *ClashProx
                 if (lookupClashHostTarget(hosts, orig_dl_server)) |dl_target| {
                     if (!stringEqualsIgnoreCase(dl_target, orig_dl_server)) {
                         if (!isClashHostIpLiteral(orig_dl_server)) {
-                            const has_dl_sni = if (proxy.xhttp_download.sni) |v| v.len > 0 else false;
+                            const has_dl_sni = (if (proxy.xhttp_download.sni) |v| v.len > 0 else false) or
+                                (if (proxy.sni) |v| v.len > 0 else false);
                             const dl_tls_enabled = proxy.xhttp_download.tls orelse (proxy.tls orelse false);
-                            const dl_is_reality = proxy.xhttp_download.reality_public_key != null;
+                            const dl_is_reality = if (proxy.xhttp_download.reality_opts_present)
+                                proxy.xhttp_download.reality_public_key != null
+                            else
+                                (dl_tls_enabled and proxy.reality_public_key != null);
                             if (!has_dl_sni and dl_tls_enabled and !dl_is_reality) {
                                 setOwnedOptionalString(allocator, &proxy.xhttp_download.sni, try allocator.dupe(u8, orig_dl_server));
                             }
@@ -3650,8 +3655,10 @@ fn parseClashProxyBlock(allocator: std.mem.Allocator, lines: []const []const u8,
                 if (kv.value.len == 0) {
                     const next_sec: ClashSection = if (stringEqualsIgnoreCase(kv.key, "headers"))
                         .xhttp_download_headers
-                    else if (stringEqualsIgnoreCase(kv.key, "reality-opts"))
-                        .xhttp_download_reality_opts
+                    else if (stringEqualsIgnoreCase(kv.key, "reality-opts")) blk: {
+                        proxy.xhttp_download.reality_opts_present = true;
+                        break :blk .xhttp_download_reality_opts;
+                    }
                     else if (stringEqualsIgnoreCase(kv.key, "alpn"))
                         .xhttp_download_alpn_list
                     else if (stringEqualsIgnoreCase(kv.key, "reuse-settings"))
@@ -3671,6 +3678,7 @@ fn parseClashProxyBlock(allocator: std.mem.Allocator, lines: []const []const u8,
                         idx += 1;
                         continue;
                     } else if (stringEqualsIgnoreCase(kv.key, "reality-opts")) {
+                        proxy.xhttp_download.reality_opts_present = true;
                         try parseClashFlowMapIntoProxy(allocator, proxy, .xhttp_download_reality_opts, kv.value[1 .. kv.value.len - 1]);
                         idx += 1;
                         continue;
@@ -4002,6 +4010,7 @@ fn parseClashFlowMapIntoProxy(allocator: std.mem.Allocator, proxy: *ClashProxy, 
                 if (stringEqualsIgnoreCase(kv.key, "headers")) {
                     try parseClashFlowMapIntoProxy(allocator, proxy, .xhttp_download_headers, kv.value[1 .. kv.value.len - 1]);
                 } else if (stringEqualsIgnoreCase(kv.key, "reality-opts")) {
+                    proxy.xhttp_download.reality_opts_present = true;
                     try parseClashFlowMapIntoProxy(allocator, proxy, .xhttp_download_reality_opts, kv.value[1 .. kv.value.len - 1]);
                 } else if (stringEqualsIgnoreCase(kv.key, "reuse-settings")) {
                     try parseClashFlowMapIntoProxy(allocator, proxy, .xhttp_download_reuse, kv.value[1 .. kv.value.len - 1]);
@@ -4597,6 +4606,7 @@ fn assignClashProxyScalar(allocator: std.mem.Allocator, proxy: *ClashProxy, sect
         },
         .xhttp_download_reality_opts => {
             proxy.xhttp_download.present = true;
+            proxy.xhttp_download.reality_opts_present = true;
             if (stringEqualsIgnoreCase(key, "public-key")) {
                 setOwnedOptionalString(allocator, &proxy.xhttp_download.reality_public_key, value);
                 return;
@@ -4751,8 +4761,12 @@ fn buildClashXhttpExtraAlloc(allocator: std.mem.Allocator, proxy: ClashProxy, op
         const dl_port = std.fmt.parseInt(u16, dl_port_text, 10) catch return error.InvalidUri;
         if (dl_server.len == 0 or dl_port == 0) return error.InvalidUri;
 
-        const dl_is_reality = dl.reality_public_key != null or (dl.tls == null and proxy.reality_public_key != null);
-        const dl_is_tls = !dl_is_reality and (dl.tls orelse (proxy.tls orelse false));
+        const dl_tls_enabled = dl.tls orelse (proxy.tls orelse false);
+        const dl_is_reality = if (dl.reality_opts_present)
+            dl.reality_public_key != null
+        else
+            (dl_tls_enabled and proxy.reality_public_key != null);
+        const dl_is_tls = !dl_is_reality and dl_tls_enabled;
         const dl_security: []const u8 = if (dl_is_reality) "reality" else if (dl_is_tls) "tls" else "none";
 
         try jsonFieldSeparator(writer, &first);
@@ -4765,10 +4779,10 @@ fn buildClashXhttpExtraAlloc(allocator: std.mem.Allocator, proxy: ClashProxy, op
         try jsonFieldString(writer, &dfirst, "security", dl_security);
 
         if (dl_is_reality) {
-            const r_sni = dl.sni orelse (if (dl.server == null) proxy.sni else null);
+            const r_sni = dl.sni orelse proxy.sni;
             const r_fp = dl.fingerprint orelse proxy.fingerprint;
-            const r_pk = dl.reality_public_key orelse proxy.reality_public_key;
-            const r_sid = dl.reality_short_id orelse proxy.reality_short_id;
+            const r_pk = if (dl.reality_opts_present) dl.reality_public_key else proxy.reality_public_key;
+            const r_sid = if (dl.reality_opts_present) dl.reality_short_id else proxy.reality_short_id;
             try jsonFieldSeparator(writer, &dfirst);
             try writer.writeAll("\"realitySettings\":{");
             var rfirst = true;
@@ -4779,17 +4793,17 @@ fn buildClashXhttpExtraAlloc(allocator: std.mem.Allocator, proxy: ClashProxy, op
             try jsonFieldMaybeString(writer, &rfirst, "spiderX", dl.reality_spider_x);
             try writer.writeByte('}');
         } else if (dl_is_tls) {
-            const t_sni = dl.sni orelse (if (dl.server == null) proxy.sni else null);
+            const t_sni = dl.sni orelse proxy.sni;
             const t_fp = dl.fingerprint orelse proxy.fingerprint;
             const t_alpn = dl.alpn orelse proxy.alpn;
             const raw_dl_ai: ?bool = if (dl.cert_fingerprint != null)
                 true
             else if (dl.skip_cert_verify != null)
                 dl.skip_cert_verify
-            else if (dl.server == null)
-                (if (proxy.cert_fingerprint != null) true else proxy.skip_cert_verify)
+            else if (proxy.cert_fingerprint != null)
+                true
             else
-                null;
+                proxy.skip_cert_verify;
             const dl_ai = if (options.force_secure)
                 false
             else if (options.sub_ai_force)
@@ -10084,6 +10098,225 @@ test "clash yaml xhttp download-settings respects force_secure and filter-xray-r
     var chk2 = try checkXrayRetiredNodeAlloc(a, p2.value.object);
     defer chk2.deinit(a);
     try std.testing.expect(chk2.warn_reason == null and chk2.hard_reason == null);
+}
+
+test "clash yaml vless xhttp download-settings inherits REALITY and SNI like Mihomo (#33980)" {
+    const a = std.testing.allocator;
+    const sample =
+        \\proxies:
+        \\  - name: sample-a-tls-true
+        \\    type: vless
+        \\    server: up.example
+        \\    port: 443
+        \\    uuid: 11111111-2222-4333-8444-555555555555
+        \\    tls: true
+        \\    servername: sni.example
+        \\    client-fingerprint: chrome
+        \\    reality-opts:
+        \\      public-key: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+        \\      short-id: "1234"
+        \\    network: xhttp
+        \\    xhttp-opts:
+        \\      mode: auto
+        \\      path: /up
+        \\      download-settings:
+        \\        server: down.example
+        \\        port: 8443
+        \\        tls: true
+        \\        path: /down
+        \\  - name: sample-b-tls-omitted
+        \\    type: vless
+        \\    server: up.example
+        \\    port: 443
+        \\    uuid: 11111111-2222-4333-8444-555555555555
+        \\    tls: true
+        \\    servername: sni.example
+        \\    client-fingerprint: chrome
+        \\    reality-opts:
+        \\      public-key: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+        \\      short-id: "1234"
+        \\    network: xhttp
+        \\    xhttp-opts:
+        \\      mode: auto
+        \\      path: /up
+        \\      download-settings:
+        \\        server: down.example
+        \\        port: 8443
+        \\        path: /down
+        \\  - name: sample-c-explicit-override
+        \\    type: vless
+        \\    server: up.example
+        \\    port: 443
+        \\    uuid: 11111111-2222-4333-8444-555555555555
+        \\    tls: true
+        \\    servername: sni.example
+        \\    client-fingerprint: chrome
+        \\    reality-opts:
+        \\      public-key: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+        \\      short-id: "1234"
+        \\    network: xhttp
+        \\    xhttp-opts:
+        \\      mode: auto
+        \\      path: /up
+        \\      download-settings:
+        \\        server: down.example
+        \\        port: 8443
+        \\        tls: true
+        \\        servername: down-sni.example
+        \\        client-fingerprint: firefox
+        \\        path: /down
+        \\        reality-opts:
+        \\          public-key: "DOWNLINK_PUBKEY"
+        \\  - name: sample-d-empty-reality-opts-plain-tls
+        \\    type: vless
+        \\    server: up.example
+        \\    port: 443
+        \\    uuid: 11111111-2222-4333-8444-555555555555
+        \\    tls: true
+        \\    servername: sni.example
+        \\    client-fingerprint: chrome
+        \\    reality-opts:
+        \\      public-key: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+        \\      short-id: "1234"
+        \\    network: xhttp
+        \\    xhttp-opts:
+        \\      mode: auto
+        \\      path: /up
+        \\      download-settings:
+        \\        server: down.example
+        \\        port: 8443
+        \\        tls: true
+        \\        reality-opts: {}
+        \\        path: /down
+        \\  - name: sample-e-tls-false
+        \\    type: vless
+        \\    server: up.example
+        \\    port: 443
+        \\    uuid: 11111111-2222-4333-8444-555555555555
+        \\    tls: true
+        \\    servername: sni.example
+        \\    reality-opts:
+        \\      public-key: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+        \\      short-id: "1234"
+        \\    network: xhttp
+        \\    xhttp-opts:
+        \\      mode: auto
+        \\      path: /up
+        \\      download-settings:
+        \\        server: down.example
+        \\        port: 80
+        \\        tls: false
+        \\        path: /down
+        \\  - name: sample-f-plain-tls-sni-inherit
+        \\    type: vless
+        \\    server: up.example
+        \\    port: 443
+        \\    uuid: 11111111-2222-4333-8444-555555555555
+        \\    tls: true
+        \\    servername: tls-sni.example
+        \\    network: xhttp
+        \\    xhttp-opts:
+        \\      mode: auto
+        \\      path: /up
+        \\      download-settings:
+        \\        server: down.example
+        \\        port: 8443
+        \\        path: /down
+        \\
+    ;
+    for ([_][]const u8{ "full", "lite" }) |pkg| {
+        const opts = Options{
+            .command = .parse_uri_lines,
+            .format = .fancyss,
+            .mode = "7",
+            .pkg_type = pkg,
+        };
+        var res = try parseSubscription(a, sample, opts);
+        defer res.deinit(a);
+        try std.testing.expectEqual(@as(usize, 6), res.nodes.items.len);
+
+        // Sample A (dl.tls=true, no reality-opts, no servername) & Sample B (dl.tls omitted):
+        // both inherit REALITY (publicKey + shortId) and SNI from main connection.
+        for ([_]usize{ 0, 1 }) |idx| {
+            const line = (try buildFancyssNodeJsonAlloc(a, res.nodes.items[idx], opts)).?;
+            defer a.free(line);
+            var parsed = try std.json.parseFromSlice(std.json.Value, a, line, .{});
+            defer parsed.deinit();
+            const obj = parsed.value.object;
+            try std.testing.expectEqualStrings("up.example", obj.get("server").?.string);
+            try std.testing.expectEqualStrings("/up", obj.get("xray_network_path").?.string);
+            var ex = try std.json.parseFromSlice(std.json.Value, a, obj.get("xray_xhttp_extra").?.string, .{});
+            defer ex.deinit();
+            const dl = ex.value.object.get("downloadSettings").?.object;
+            try std.testing.expectEqualStrings("down.example", dl.get("address").?.string);
+            try std.testing.expectEqual(@as(i64, 8443), dl.get("port").?.integer);
+            try std.testing.expectEqualStrings("reality", dl.get("security").?.string);
+            const rs = dl.get("realitySettings").?.object;
+            try std.testing.expectEqualStrings("sni.example", rs.get("serverName").?.string);
+            try std.testing.expectEqualStrings("chrome", rs.get("fingerprint").?.string);
+            try std.testing.expectEqualStrings("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8", rs.get("publicKey").?.string);
+            try std.testing.expectEqualStrings("1234", rs.get("shortId").?.string);
+            try std.testing.expectEqualStrings("/down", dl.get("xhttpSettings").?.object.get("path").?.string);
+        }
+
+        // Sample C: explicit downlink reality-opts + servername overrides main without leaking main shortId
+        {
+            const line = (try buildFancyssNodeJsonAlloc(a, res.nodes.items[2], opts)).?;
+            defer a.free(line);
+            var parsed = try std.json.parseFromSlice(std.json.Value, a, line, .{});
+            defer parsed.deinit();
+            var ex = try std.json.parseFromSlice(std.json.Value, a, parsed.value.object.get("xray_xhttp_extra").?.string, .{});
+            defer ex.deinit();
+            const dl = ex.value.object.get("downloadSettings").?.object;
+            try std.testing.expectEqualStrings("reality", dl.get("security").?.string);
+            const rs = dl.get("realitySettings").?.object;
+            try std.testing.expectEqualStrings("down-sni.example", rs.get("serverName").?.string);
+            try std.testing.expectEqualStrings("firefox", rs.get("fingerprint").?.string);
+            try std.testing.expectEqualStrings("DOWNLINK_PUBKEY", rs.get("publicKey").?.string);
+            try std.testing.expect(rs.get("shortId") == null);
+        }
+
+        // Sample D: explicit empty reality-opts: {} clears inherited REALITY and uses plain TLS + inherited SNI
+        {
+            const line = (try buildFancyssNodeJsonAlloc(a, res.nodes.items[3], opts)).?;
+            defer a.free(line);
+            var parsed = try std.json.parseFromSlice(std.json.Value, a, line, .{});
+            defer parsed.deinit();
+            var ex = try std.json.parseFromSlice(std.json.Value, a, parsed.value.object.get("xray_xhttp_extra").?.string, .{});
+            defer ex.deinit();
+            const dl = ex.value.object.get("downloadSettings").?.object;
+            try std.testing.expectEqualStrings("tls", dl.get("security").?.string);
+            try std.testing.expect(dl.get("realitySettings") == null);
+            try std.testing.expectEqualStrings("sni.example", dl.get("tlsSettings").?.object.get("serverName").?.string);
+        }
+
+        // Sample E: explicit tls: false disables TLS/REALITY on downlink
+        {
+            const line = (try buildFancyssNodeJsonAlloc(a, res.nodes.items[4], opts)).?;
+            defer a.free(line);
+            var parsed = try std.json.parseFromSlice(std.json.Value, a, line, .{});
+            defer parsed.deinit();
+            var ex = try std.json.parseFromSlice(std.json.Value, a, parsed.value.object.get("xray_xhttp_extra").?.string, .{});
+            defer ex.deinit();
+            const dl = ex.value.object.get("downloadSettings").?.object;
+            try std.testing.expectEqualStrings("none", dl.get("security").?.string);
+            try std.testing.expect(dl.get("realitySettings") == null);
+            try std.testing.expect(dl.get("tlsSettings") == null);
+        }
+
+        // Sample F: plain TLS uplink inherits servername into downlink tlsSettings even when dl.server differs
+        {
+            const line = (try buildFancyssNodeJsonAlloc(a, res.nodes.items[5], opts)).?;
+            defer a.free(line);
+            var parsed = try std.json.parseFromSlice(std.json.Value, a, line, .{});
+            defer parsed.deinit();
+            var ex = try std.json.parseFromSlice(std.json.Value, a, parsed.value.object.get("xray_xhttp_extra").?.string, .{});
+            defer ex.deinit();
+            const dl = ex.value.object.get("downloadSettings").?.object;
+            try std.testing.expectEqualStrings("tls", dl.get("security").?.string);
+            try std.testing.expectEqualStrings("tls-sni.example", dl.get("tlsSettings").?.object.get("serverName").?.string);
+        }
+    }
 }
 
 test "extract-dns parses proxy-server-nameserver-policy without mixing into default list (#33976)" {

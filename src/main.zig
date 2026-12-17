@@ -2385,7 +2385,9 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
         try jsonFieldString(writer, &first, "xray_grpc_mode", nonEmptyOr(x_grpc_mode, "gun"));
         try jsonFieldMaybeString(writer, &first, "xray_grpc_authority", authority_value);
         try jsonFieldString(writer, &first, "xray_xhttp_mode", nonEmptyOr(x_xhttp_mode, "auto"));
-        try jsonFieldMaybeString(writer, &first, "xray_xhttp_extra", node.xhttp_extra);
+        const sanitized_xhttp_extra = try sanitizeXhttpExtraForceSecureAlloc(allocator, node.xhttp_extra, options.force_secure);
+        defer if (sanitized_xhttp_extra) |v| allocator.free(v);
+        try jsonFieldMaybeString(writer, &first, "xray_xhttp_extra", sanitized_xhttp_extra orelse node.xhttp_extra);
         try jsonFieldMaybeString(writer, &first, "xray_fm", node.finalmask);
         try jsonFieldString(writer, &first, "xray_headtype_kcp", if (std.mem.eql(u8, network, "kcp")) nonEmptyOr(headtype, "none") else "none");
         try jsonFieldString(writer, &first, "xray_headtype_quic", if (std.mem.eql(u8, network, "quic")) nonEmptyOr(headtype, "none") else "none");
@@ -2666,6 +2668,38 @@ fn isAsciiDigits(value: []const u8) bool {
         if (ch < '0' or ch > '9') return false;
     }
     return true;
+}
+
+fn stripAllowInsecureInValue(value: *std.json.Value) void {
+    switch (value.*) {
+        .object => |*obj| {
+            _ = obj.swapRemove("allowInsecure");
+            _ = obj.swapRemove("allow_insecure");
+            _ = obj.swapRemove("insecure");
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                stripAllowInsecureInValue(entry.value_ptr);
+            }
+        },
+        .array => |*arr| {
+            for (arr.items) |*item| {
+                stripAllowInsecureInValue(item);
+            }
+        },
+        else => {},
+    }
+}
+
+fn sanitizeXhttpExtraForceSecureAlloc(allocator: std.mem.Allocator, raw_opt: ?[]const u8, force_secure: bool) !?[]u8 {
+    const raw = raw_opt orelse return null;
+    if (!force_secure or raw.len == 0) return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return null;
+    defer parsed.deinit();
+    stripAllowInsecureInValue(&parsed.value);
+    var out = std.ArrayList(u8){};
+    defer out.deinit(allocator);
+    try out.writer(allocator).print("{f}", .{std.json.fmt(parsed.value, .{})});
+    return try out.toOwnedSlice(allocator);
 }
 
 fn effectiveAllowInsecure(node: NormalizedNode, options: Options) bool {
@@ -4806,8 +4840,6 @@ fn buildClashXhttpExtraAlloc(allocator: std.mem.Allocator, proxy: ClashProxy, op
                 proxy.skip_cert_verify;
             const dl_ai = if (options.force_secure)
                 false
-            else if (options.sub_ai_force)
-                true
             else
                 (raw_dl_ai orelse false);
 
@@ -10381,4 +10413,50 @@ test "default node mode is 7 (xray shunt) unless specified or unsupported protoc
     const j0_exp = (try buildFancyssNodeJsonAlloc(a, res.nodes.items[0], opts_explicit)).?;
     defer a.free(j0_exp);
     try std.testing.expect(std.mem.indexOf(u8, j0_exp, "\"mode\":\"1\"") != null);
+}
+
+test "xhttp downloadSettings uniformly honors force_secure and ignores sub_ai_force on VLESS (audit B7)" {
+    const a = std.testing.allocator;
+    // 1. VLESS URI with extra.downloadSettings.tlsSettings.allowInsecure=true
+    const uri =
+        "vless://11111111-2222-3333-4444-555555555555@up.example:443?type=xhttp&security=tls&allowInsecure=1&sni=up.example&extra=%7B%22downloadSettings%22%3A%7B%22address%22%3A%22dl.example%22%2C%22port%22%3A443%2C%22network%22%3A%22xhttp%22%2C%22security%22%3A%22tls%22%2C%22tlsSettings%22%3A%7B%22serverName%22%3A%22dl.example%22%2C%22allowInsecure%22%3Atrue%7D%7D%7D#XhttpUriAI\n";
+    const opts_fs = Options{ .command = .parse_uri_lines, .format = .fancyss, .mode = "7", .pkg_type = "full", .force_secure = true, .sub_ai_force = true };
+    var res_fs = try parseSubscription(a, uri, opts_fs);
+    defer res_fs.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), res_fs.nodes.items.len);
+    const j_fs = (try buildFancyssNodeJsonAlloc(a, res_fs.nodes.items[0], opts_fs)).?;
+    defer a.free(j_fs);
+    try std.testing.expect(std.mem.indexOf(u8, j_fs, "xray_network_security_ai") == null);
+    try std.testing.expect(std.mem.indexOf(u8, j_fs, "allowInsecure") == null);
+    try std.testing.expect(std.mem.indexOf(u8, j_fs, "dl.example") != null);
+
+    // 2. Clash VLESS XHTTP with explicit skip-cert-verify: false under --sub-ai 1 must NOT inject allowInsecure: true
+    const clash =
+        \\proxies:
+        \\  - name: ClashXhttpTls
+        \\    type: vless
+        \\    server: up.example
+        \\    port: 443
+        \\    uuid: 11111111-2222-3333-4444-555555555555
+        \\    tls: true
+        \\    servername: up.example
+        \\    skip-cert-verify: false
+        \\    network: xhttp
+        \\    xhttp-opts:
+        \\      path: /x
+        \\      download-settings:
+        \\        server: dl.example
+        \\        port: 8443
+        \\        tls: true
+        \\        servername: dl.example
+        \\        skip-cert-verify: false
+        \\
+    ;
+    const opts_ai = Options{ .command = .parse_uri_lines, .format = .fancyss, .mode = "7", .pkg_type = "full", .sub_ai_force = true };
+    var res_ai = try parseSubscription(a, clash, opts_ai);
+    defer res_ai.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), res_ai.nodes.items.len);
+    const j_ai = (try buildFancyssNodeJsonAlloc(a, res_ai.nodes.items[0], opts_ai)).?;
+    defer a.free(j_ai);
+    try std.testing.expect(std.mem.indexOf(u8, j_ai, "allowInsecure") == null);
 }

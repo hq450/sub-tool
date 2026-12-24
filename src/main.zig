@@ -4,7 +4,7 @@ const c_regex = @cImport({
     @cInclude("regex.h");
 });
 
-const app_version = "0.1.48";
+const app_version = "0.1.49";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -1157,7 +1157,9 @@ fn runSummary(allocator: std.mem.Allocator, options: Options) !void {
     var scheme_counts = std.StringHashMap(usize).init(allocator);
     defer scheme_counts.deinit();
 
+    var real_node_count: usize = 0;
     for (result.nodes.items) |node| {
+        if (!isInfoNodeName(node.name)) real_node_count += 1;
         const entry = try scheme_counts.getOrPut(node.scheme);
         if (!entry.found_existing) entry.value_ptr.* = 0;
         entry.value_ptr.* += 1;
@@ -1165,7 +1167,7 @@ fn runSummary(allocator: std.mem.Allocator, options: Options) !void {
 
     const stdout = std.fs.File.stdout().deprecatedWriter();
     try stdout.print(
-        "{{\"kind\":\"{s}\",\"total_lines\":{d},\"valid_lines\":{d},\"invalid_lines\":{d},\"ignored_lines\":{d},\"node_count\":{d},\"schemes\":{{",
+        "{{\"kind\":\"{s}\",\"total_lines\":{d},\"valid_lines\":{d},\"invalid_lines\":{d},\"ignored_lines\":{d},\"node_count\":{d},\"real_node_count\":{d},\"schemes\":{{",
         .{
             result.kind.name(),
             result.total_lines,
@@ -1173,6 +1175,7 @@ fn runSummary(allocator: std.mem.Allocator, options: Options) !void {
             result.invalid_lines,
             result.ignored_lines,
             result.nodes.items.len,
+            real_node_count,
         },
     );
 
@@ -1883,6 +1886,7 @@ fn isInfoNodeName(name: []const u8) bool {
         std.mem.startsWith(u8, name, "到期时间：") or
         std.mem.startsWith(u8, name, "流量重置:") or
         std.mem.startsWith(u8, name, "流量重置：") or
+        std.mem.startsWith(u8, name, "距离下次重置") or
         std.mem.startsWith(u8, name, "更新于:") or
         std.mem.startsWith(u8, name, "更新于：") or
         std.mem.startsWith(u8, name, "更新时间:") or
@@ -2556,6 +2560,7 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
         try jsonFieldPort(writer, &first, "anytls_port", node.port);
         try jsonFieldMaybeString(writer, &first, "anytls_pass", node.password);
         try jsonFieldMaybeString(writer, &first, "anytls_sni", node.sni);
+        try jsonFieldMaybeString(writer, &first, "anytls_pcs", node.public_key);
         try jsonFieldMaybeString(writer, &first, "anytls_ai", if (ai) "1" else null);
         if (node.anytls_options) |extra| {
             inline for (anytls_option_specs) |opt| {
@@ -5130,11 +5135,8 @@ fn clashProxyToNormalizedNode(allocator: std.mem.Allocator, proxy: ClashProxy, o
         if (proxy.anytls_options.present()) node.anytls_options = proxy.anytls_options;
         node.password = try allocator.dupe(u8, password);
         if (proxy.sni) |v| node.sni = try allocator.dupe(u8, v);
-        if (proxy.cert_fingerprint != null) {
-            node.allow_insecure = true;
-        } else if (proxy.skip_cert_verify) |v| {
-            node.allow_insecure = v;
-        }
+        if (proxy.cert_fingerprint) |v| node.public_key = try allocator.dupe(u8, v);
+        if (proxy.skip_cert_verify) |v| node.allow_insecure = v;
         return node;
     }
 
@@ -5439,7 +5441,34 @@ fn parseVmessUriEncoded(allocator: std.mem.Allocator, line: []const u8, options:
     node.uuid = try allocator.dupe(u8, uuid);
     if (method) |m| node.method = try allocator.dupe(u8, m);
     if (try queryValueAlloc(allocator, query_main.query, "network")) |v| node.network = v;
-    if (try queryValueAlloc(allocator, query_main.query, "type")) |v| node.protocol = v;
+    if (node.network == null) {
+        if (try queryValueAlloc(allocator, query_main.query, "obfs")) |v| {
+            defer allocator.free(v);
+            if (stringEqualsIgnoreCase(v, "websocket") or stringEqualsIgnoreCase(v, "ws")) {
+                node.network = try allocator.dupe(u8, "ws");
+            } else if (stringEqualsIgnoreCase(v, "http")) {
+                node.network = try allocator.dupe(u8, "tcp");
+                if (node.protocol == null) node.protocol = try allocator.dupe(u8, "http");
+            } else if (stringEqualsIgnoreCase(v, "grpc")) {
+                node.network = try allocator.dupe(u8, "grpc");
+            } else if (stringEqualsIgnoreCase(v, "h2")) {
+                node.network = try allocator.dupe(u8, "h2");
+            } else if (stringEqualsIgnoreCase(v, "kcp") or stringEqualsIgnoreCase(v, "mkcp")) {
+                node.network = try allocator.dupe(u8, "kcp");
+            } else if (stringEqualsIgnoreCase(v, "xhttp") or stringEqualsIgnoreCase(v, "splithttp")) {
+                node.network = try allocator.dupe(u8, "xhttp");
+            } else if (!stringEqualsIgnoreCase(v, "none") and v.len > 0) {
+                node.network = try asciiLowerAlloc(allocator, v);
+            }
+        }
+    }
+    if (try queryValueAlloc(allocator, query_main.query, "type")) |v| {
+        if (node.protocol == null) {
+            node.protocol = v;
+        } else {
+            allocator.free(v);
+        }
+    }
     if (try queryValueAlloc(allocator, query_main.query, "wsPath")) |v| node.path = v;
     if (try queryValueAlloc(allocator, query_main.query, "path")) |v| {
         if (node.path == null) {
@@ -5449,7 +5478,13 @@ fn parseVmessUriEncoded(allocator: std.mem.Allocator, line: []const u8, options:
         }
     }
     if (try queryValueAlloc(allocator, query_main.query, "host")) |v| node.host = v;
+    if (node.host == null) {
+        if (try queryValueAlloc(allocator, query_main.query, "obfsParam")) |v| node.host = v;
+    }
     if (try queryValueAlloc(allocator, query_main.query, "sni")) |v| node.sni = v;
+    if (node.sni == null) {
+        if (try queryValueAlloc(allocator, query_main.query, "peer")) |v| node.sni = v;
+    }
     if (try queryValueAlloc(allocator, query_main.query, "tls")) |v| {
         if (std.mem.eql(u8, v, "1") or stringEqualsIgnoreCase(v, "tls") or stringEqualsIgnoreCase(v, "true")) {
             allocator.free(v);
@@ -5459,7 +5494,13 @@ fn parseVmessUriEncoded(allocator: std.mem.Allocator, line: []const u8, options:
         }
     }
     if (try queryValueAlloc(allocator, query_main.query, "aid")) |v| node.protocol_param = v;
+    if (node.protocol_param == null) {
+        if (try queryValueAlloc(allocator, query_main.query, "alterId")) |v| node.protocol_param = v;
+    }
     if (try queryBoolValue(query_main.query, "allowInsecure")) |v| node.allow_insecure = v;
+    if (try queryBoolValue(query_main.query, "insecure")) |v| node.allow_insecure = v;
+    if (try queryBoolValue(query_main.query, "skip-cert-verify")) |v| node.allow_insecure = v;
+    if (try queryBoolValue(query_main.query, "skip_cert_verify")) |v| node.allow_insecure = v;
     if (options.include_raw) node.raw_uri = try allocator.dupe(u8, line);
     return node;
 }
@@ -5516,6 +5557,9 @@ fn parseVlessLike(allocator: std.mem.Allocator, scheme: []const u8, line: []cons
         if (try queryValueAlloc(allocator, query, "host")) |v| node.host = v;
         if (try queryValueAlloc(allocator, query, "path")) |v| node.path = v;
         if (try queryValueAlloc(allocator, query, "sni")) |v| node.sni = v;
+        if (node.sni == null) {
+            if (try queryValueAlloc(allocator, query, "peer")) |v| node.sni = v;
+        }
         if (try queryValueAlloc(allocator, query, "flow")) |v| node.flow = v;
         if (try queryValueAlloc(allocator, query, "fp")) |v| node.fingerprint = v;
         if (try queryValueAlloc(allocator, query, "pbk")) |v| node.public_key = v;
@@ -5851,14 +5895,15 @@ fn parseHy2(allocator: std.mem.Allocator, scheme: []const u8, line: []const u8, 
         }
     }
     if (try queryValueAlloc(allocator, query_main.query, "sni")) |v| node.sni = v;
+    if (node.sni == null) {
+        if (try queryValueAlloc(allocator, query_main.query, "peer")) |v| node.sni = v;
+    }
     if (try queryValueAlloc(allocator, query_main.query, "obfs")) |v| node.obfs = v;
     if (try queryValueAlloc(allocator, query_main.query, "obfs-password")) |v| node.obfs_password = v;
     if (try queryValueAlloc(allocator, query_main.query, "pinSHA256")) |v| node.public_key = v;
-    if (try queryValueAlloc(allocator, query_main.query, "pcs")) |v| {
+    for ([_][]const u8{ "pcs", "hpkp" }) |key| {
         if (node.public_key == null) {
-            node.public_key = v;
-        } else {
-            allocator.free(v);
+            if (try queryValueAlloc(allocator, query_main.query, key)) |v| node.public_key = v;
         }
     }
     if (try queryBoolValue(query_main.query, "insecure")) |v| node.allow_insecure = v;
@@ -5886,10 +5931,24 @@ fn parseAnyTls(allocator: std.mem.Allocator, line: []const u8, options: Options)
     node.password = if (password.len > 0) try urlDecodeAlloc(allocator, password) else try tuicQuery(allocator, query_main.query, &.{ "password", "passwd", "token" });
     if (node.password == null or node.password.?.len == 0) return error.InvalidUri;
     if (try queryValueAlloc(allocator, query_main.query, "sni")) |value| node.sni = value;
+    if (node.sni == null) {
+        if (try queryValueAlloc(allocator, query_main.query, "peer")) |value| node.sni = value;
+    }
+    for ([_][]const u8{ "pcs", "hpkp", "pinSHA256", "fingerprint" }) |key| {
+        if (node.public_key != null) break;
+        if (try queryValueAlloc(allocator, query_main.query, key)) |value| {
+            if (std.mem.eql(u8, key, "fingerprint") and !looksLikeCertPinFingerprint(value)) {
+                allocator.free(value);
+            } else {
+                node.public_key = value;
+            }
+        }
+    }
     if (try queryBoolValue(query_main.query, "insecure")) |value| node.allow_insecure = value;
     if (try queryBoolValue(query_main.query, "allowInsecure")) |value| node.allow_insecure = value;
     if (try queryBoolValue(query_main.query, "allow_insecure")) |value| node.allow_insecure = value;
     if (try queryBoolValue(query_main.query, "skip_cert_verify")) |value| node.allow_insecure = value;
+    if (try queryBoolValue(query_main.query, "skip-cert-verify")) |value| node.allow_insecure = value;
     var extra = AnyTlsOptions{};
     inline for (anytls_option_specs) |opt| {
         if (try queryValueAlloc(allocator, query_main.query, opt.name)) |v| {
@@ -7132,7 +7191,8 @@ test "clash YAML cert-pin fingerprint sets allow_insecure without clobbering cli
         try assignClashProxyScalar(a, &p, .root, "fingerprint", "'33:28:5C:58:23:56:16:6C:64:58:39:21:F9:CF:98:17:B1:3F:3D:85:12:70:CB:E2:01:A9:42:ED:83:AF:08:87'");
         var node = try clashProxyToNormalizedNode(a, p, opts);
         defer node.deinit(a);
-        try std.testing.expectEqual(true, node.allow_insecure.?);
+        try std.testing.expectEqual(false, node.allow_insecure.?);
+        try std.testing.expectEqualStrings("33:28:5C:58:23:56:16:6C:64:58:39:21:F9:CF:98:17:B1:3F:3D:85:12:70:CB:E2:01:A9:42:ED:83:AF:08:87", node.public_key.?);
     }
     {
         var p = ClashProxy{};
@@ -10459,4 +10519,46 @@ test "xhttp downloadSettings uniformly honors force_secure and ignores sub_ai_fo
     const j_ai = (try buildFancyssNodeJsonAlloc(a, res_ai.nodes.items[0], opts_ai)).?;
     defer a.free(j_ai);
     try std.testing.expect(std.mem.indexOf(u8, j_ai, "allowInsecure") == null);
+}
+
+test "Shadowrocket anytls peer+hpkp, Clash anytls fingerprint, and Shadowrocket vmess ws+obfsParam+peer" {
+    const a = std.testing.allocator;
+    const pin = "33:28:5C:58:23:56:16:6C:64:58:39:21:F9:CF:98:17:B1:3F:3D:85:12:70:CB:E2:01:A9:42:ED:83:AF:08:87";
+    const sr_input =
+        "anytls://pw1@a.example.com:443?peer=cdn.example.net&insecure=0&alpn=h2&udp=1&hpkp=33%3A28%3A5C%3A58%3A23%3A56%3A16%3A6C%3A64%3A58%3A39%3A21%3AF9%3ACF%3A98%3A17%3AB1%3A3F%3A3D%3A85%3A12%3A70%3ACB%3AE2%3A01%3AA9%3A42%3AED%3A83%3AAF%3A08%3A87#SR-AnyTLS\n" ++
+        "vmess://YXV0bzoxMTExMTExMS0yMjIyLTQzMzMtODQ0NC01NTU1NTU1NTU1NTVAY2ZuLmV4YW1wbGUuY29tOjQ0Mw==?tfo=1&remark=SR-VMess-WS&alterId=0&tls=1&peer=cf.example.net&obfs=websocket&path=%2Fws%2F1%3Fed%3D4096&obfsParam=cf.example.net\n";
+
+    const opts_fs = Options{ .command = .parse_uri_lines, .format = .fancyss, .mode = "7", .pkg_type = "full", .force_secure = true, .include_raw = true };
+    var sr_res = try parseSubscription(a, sr_input, opts_fs);
+    defer sr_res.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), sr_res.nodes.items.len);
+
+    const at_json = (try buildFancyssNodeJsonAlloc(a, sr_res.nodes.items[0], opts_fs)).?;
+    defer a.free(at_json);
+    try std.testing.expect(std.mem.indexOf(u8, at_json, "\"anytls_sni\":\"cdn.example.net\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, at_json, "\"anytls_pcs\":\"" ++ pin ++ "\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, at_json, "\"anytls_ai\":\"1\"") == null);
+
+    const vm_json = (try buildFancyssNodeJsonAlloc(a, sr_res.nodes.items[1], opts_fs)).?;
+    defer a.free(vm_json);
+    try std.testing.expect(std.mem.indexOf(u8, vm_json, "_network\":\"ws\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, vm_json, "_network_host\":\"cf.example.net\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, vm_json, "_network_security\":\"tls\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, vm_json, "_network_security_sni\":\"cf.example.net\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, vm_json, "_network_path\":\"/ws/1?ed=4096\"") != null);
+
+    const clash_input =
+        \\proxies:
+        \\  - { name: 'Clash-AnyTLS', type: anytls, server: a.example.com, port: 443, password: pw1, skip-cert-verify: false, sni: cdn.example.net, fingerprint: '33:28:5C:58:23:56:16:6C:64:58:39:21:F9:CF:98:17:B1:3F:3D:85:12:70:CB:E2:01:A9:42:ED:83:AF:08:87' }
+        \\
+    ;
+    var cl_res = try parseSubscription(a, clash_input, opts_fs);
+    defer cl_res.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), cl_res.nodes.items.len);
+    const cl_json = (try buildFancyssNodeJsonAlloc(a, cl_res.nodes.items[0], opts_fs)).?;
+    defer a.free(cl_json);
+    try std.testing.expect(std.mem.indexOf(u8, cl_json, "\"anytls_sni\":\"cdn.example.net\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cl_json, "\"anytls_pcs\":\"" ++ pin ++ "\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cl_json, "\"anytls_ai\":\"1\"") == null);
+    try std.testing.expect(isInfoNodeName("距离下次重置剩余：16 天"));
 }

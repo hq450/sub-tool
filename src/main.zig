@@ -4,7 +4,7 @@ const c_regex = @cImport({
     @cInclude("regex.h");
 });
 
-const app_version = "0.1.49";
+const app_version = "0.1.50";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -6243,26 +6243,207 @@ fn isMetaRefreshTerminator(ch: u8) bool {
     return isInlineSpace(ch) or ch == '"' or ch == '\'' or ch == '>' or ch == ';';
 }
 
+fn isClashYamlTopProfileKey(key: []const u8) bool {
+    return stringEqualsIgnoreCase(key, "proxy-groups") or
+        stringEqualsIgnoreCase(key, "proxy group") or
+        stringEqualsIgnoreCase(key, "rules") or
+        stringEqualsIgnoreCase(key, "rule") or
+        stringEqualsIgnoreCase(key, "port") or
+        stringEqualsIgnoreCase(key, "socks-port") or
+        stringEqualsIgnoreCase(key, "redir-port") or
+        stringEqualsIgnoreCase(key, "mixed-port") or
+        stringEqualsIgnoreCase(key, "tproxy-port") or
+        stringEqualsIgnoreCase(key, "external-controller");
+}
+
+fn isKnownClashProxyType(value_raw: []const u8) bool {
+    var value = std.mem.trim(u8, value_raw, " \t");
+    if (value.len >= 2 and ((value[0] == '"' and value[value.len - 1] == '"') or (value[0] == '\'' and value[value.len - 1] == '\''))) {
+        value = value[1 .. value.len - 1];
+    }
+    return stringEqualsIgnoreCase(value, "ss") or
+        stringEqualsIgnoreCase(value, "ssr") or
+        stringEqualsIgnoreCase(value, "vmess") or
+        stringEqualsIgnoreCase(value, "vless") or
+        stringEqualsIgnoreCase(value, "trojan") or
+        stringEqualsIgnoreCase(value, "hysteria") or
+        stringEqualsIgnoreCase(value, "hysteria2") or
+        stringEqualsIgnoreCase(value, "hy2") or
+        stringEqualsIgnoreCase(value, "tuic") or
+        stringEqualsIgnoreCase(value, "anytls") or
+        stringEqualsIgnoreCase(value, "socks5") or
+        stringEqualsIgnoreCase(value, "http") or
+        stringEqualsIgnoreCase(value, "snell") or
+        stringEqualsIgnoreCase(value, "wireguard") or
+        stringEqualsIgnoreCase(value, "naive") or
+        stringEqualsIgnoreCase(value, "mieru") or
+        stringEqualsIgnoreCase(value, "ssh");
+}
+
+const ClashProxyProbe = struct {
+    has_known_type: bool = false,
+    has_any_type: bool = false,
+    has_name: bool = false,
+    has_server: bool = false,
+    has_port: bool = false,
+
+    fn feedKeyValue(self: *ClashProxyProbe, key: []const u8, value: []const u8) void {
+        if (value.len == 0) return;
+        if (stringEqualsIgnoreCase(key, "type")) {
+            self.has_any_type = true;
+            if (isKnownClashProxyType(value)) self.has_known_type = true;
+        } else if (stringEqualsIgnoreCase(key, "name")) {
+            self.has_name = true;
+        } else if (stringEqualsIgnoreCase(key, "server")) {
+            self.has_server = true;
+        } else if (stringEqualsIgnoreCase(key, "port") or stringEqualsIgnoreCase(key, "ports")) {
+            self.has_port = true;
+        }
+    }
+
+    fn isValid(self: ClashProxyProbe) bool {
+        if (self.has_known_type and (self.has_server or self.has_name or self.has_port)) return true;
+        return self.has_any_type and self.has_server and self.has_port;
+    }
+};
+
+fn probeClashFlowMap(body: []const u8) bool {
+    var probe = ClashProxyProbe{};
+    var start: usize = 0;
+    var idx: usize = 0;
+    var in_single = false;
+    var in_double = false;
+    var escape = false;
+    var brace_depth: usize = 0;
+    var bracket_depth: usize = 0;
+
+    while (idx <= body.len) : (idx += 1) {
+        const at_end = idx == body.len;
+        if (!at_end) {
+            const ch = body[idx];
+            if (escape) {
+                escape = false;
+                continue;
+            }
+            if (in_double and ch == '\\') {
+                escape = true;
+                continue;
+            }
+            if (!in_double and ch == '\'') {
+                in_single = !in_single;
+                continue;
+            }
+            if (!in_single and ch == '"') {
+                in_double = !in_double;
+                continue;
+            }
+            if (!in_single and !in_double) {
+                if (ch == '{') {
+                    brace_depth += 1;
+                    continue;
+                } else if (ch == '}' and brace_depth > 0) {
+                    brace_depth -= 1;
+                    continue;
+                } else if (ch == '[') {
+                    bracket_depth += 1;
+                    continue;
+                } else if (ch == ']' and bracket_depth > 0) {
+                    bracket_depth -= 1;
+                    continue;
+                } else if (ch != ',' or brace_depth != 0 or bracket_depth != 0) {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+        }
+        const part = std.mem.trim(u8, body[start..idx], " \t");
+        if (part.len > 0) {
+            if (splitYamlKeyValue(part)) |kv| {
+                probe.feedKeyValue(kv.key, kv.value);
+                if (probe.isValid()) return true;
+            }
+        }
+        start = idx + 1;
+    }
+    return probe.isValid();
+}
+
 fn looksLikeClashYaml(input: []const u8) bool {
-    const lower = lowercaseHeadAlloc(std.heap.c_allocator, input) catch return false;
-    defer std.heap.c_allocator.free(lower);
-    const has_proxies = std.mem.indexOf(u8, lower, "proxies:") != null or std.mem.indexOf(u8, lower, "\nproxies:") != null;
-    if (!has_proxies) return false;
-    return std.mem.indexOf(u8, lower, "proxy-groups:") != null or
-        std.mem.indexOf(u8, lower, "\nproxy-groups:") != null or
-        std.mem.indexOf(u8, lower, "rules:") != null or
-        std.mem.indexOf(u8, lower, "\nrules:") != null or
-        std.mem.indexOf(u8, lower, "rule:") != null or
-        std.mem.indexOf(u8, lower, "\nrule:") != null or
-        std.mem.indexOf(u8, lower, "type: vmess") != null or
-        std.mem.indexOf(u8, lower, "type: trojan") != null or
-        std.mem.indexOf(u8, lower, "type: anytls") != null or
-        std.mem.indexOf(u8, lower, "type: ss") != null or
-        std.mem.indexOf(u8, lower, "type: socks5") != null or
-        std.mem.indexOf(u8, lower, "port:") != null or
-        std.mem.indexOf(u8, lower, "socks-port:") != null or
-        std.mem.indexOf(u8, lower, "redir-port:") != null or
-        std.mem.indexOf(u8, lower, "external-controller:") != null;
+    const clean = trimBom(input);
+    var lines = std.mem.splitScalar(u8, clean, '\n');
+
+    var has_proxies_section = false;
+    var has_profile_key = false;
+    var in_proxies = false;
+    var in_item = false;
+    var item_indent: usize = 0;
+    var probe = ClashProxyProbe{};
+
+    while (lines.next()) |line_raw| {
+        const raw_line = std.mem.trimRight(u8, line_raw, "\r");
+        if (raw_line.len == 0) continue;
+
+        const indent = countLeadingSpaces(raw_line);
+        if (!in_proxies and indent > 0) continue;
+        if (!in_proxies and raw_line[0] == '#') continue;
+        if (!in_proxies) {
+            const scan_limit = @min(raw_line.len, 64);
+            if (std.mem.indexOfScalar(u8, raw_line[0..scan_limit], ':') == null) continue;
+        }
+
+        const no_comment = trimYamlComment(raw_line);
+        const trimmed = std.mem.trim(u8, no_comment, " \t");
+        if (trimmed.len == 0 or trimmed[0] == '#') continue;
+
+        if (in_proxies) {
+            const is_item = std.mem.eql(u8, trimmed, "-") or std.mem.startsWith(u8, trimmed, "- ");
+            if (indent == 0 and !is_item) {
+                in_proxies = false;
+                in_item = false;
+            } else {
+                if (is_item) {
+                    in_item = true;
+                    item_indent = indent;
+                    probe = .{};
+                    const first_rest = if (trimmed.len <= 1) "" else std.mem.trim(u8, trimmed[2..], " \t");
+                    if (first_rest.len >= 2 and first_rest[0] == '{' and first_rest[first_rest.len - 1] == '}') {
+                        if (probeClashFlowMap(first_rest[1 .. first_rest.len - 1])) return true;
+                        in_item = false;
+                    } else if (first_rest.len > 0) {
+                        if (splitYamlKeyValue(first_rest)) |kv| {
+                            probe.feedKeyValue(kv.key, kv.value);
+                            if (probe.isValid()) return true;
+                        }
+                    }
+                } else if (in_item and indent > item_indent) {
+                    if (splitYamlKeyValue(trimmed)) |kv| {
+                        probe.feedKeyValue(kv.key, kv.value);
+                        if (probe.isValid()) return true;
+                    }
+                }
+                continue;
+            }
+        }
+
+        if (indent != 0) continue;
+        if (std.mem.eql(u8, trimmed, "proxies:") or std.mem.eql(u8, trimmed, "Proxy:")) {
+            has_proxies_section = true;
+            in_proxies = true;
+            in_item = false;
+            probe = .{};
+            continue;
+        }
+        if (splitYamlKeyValue(trimmed)) |kv| {
+            if ((std.mem.eql(u8, kv.key, "proxies") or std.mem.eql(u8, kv.key, "Proxy")) and std.mem.eql(u8, kv.value, "[]")) {
+                has_proxies_section = true;
+            } else if (isClashYamlTopProfileKey(kv.key)) {
+                has_profile_key = true;
+            }
+        }
+    }
+
+    return has_proxies_section and has_profile_key;
 }
 
 fn looksLikeSsepEnvelope(allocator: std.mem.Allocator, input: []const u8) bool {
@@ -10561,4 +10742,91 @@ test "Shadowrocket anytls peer+hpkp, Clash anytls fingerprint, and Shadowrocket 
     try std.testing.expect(std.mem.indexOf(u8, cl_json, "\"anytls_pcs\":\"" ++ pin ++ "\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, cl_json, "\"anytls_ai\":\"1\"") == null);
     try std.testing.expect(isInfoNodeName("距离下次重置剩余：16 天"));
+}
+
+test "detect and parse clash yaml when proxies appears after 4096 bytes (#33982)" {
+    const a = std.testing.allocator;
+    const opts_fs = Options{ .command = .parse_uri_lines, .format = .fancyss, .mode = "7", .pkg_type = "full" };
+
+    for ([_]usize{ 0, 220 }) |comment_lines| {
+        var buf = std.ArrayList(u8){};
+        defer buf.deinit(a);
+        try buf.appendSlice(a, "mode: rule\n");
+        var i: usize = 0;
+        while (i < comment_lines) : (i += 1) {
+            try buf.appendSlice(a, "# 0123456789abcdef\n");
+        }
+        try buf.appendSlice(a,
+            \\proxies:
+            \\  - name: demo
+            \\    type: vless
+            \\    server: example.org
+            \\    port: 443
+            \\    uuid: 123e4567-e89b-12d3-a456-426614174000
+            \\
+        );
+
+        const info = try detectContentInfo(a, buf.items);
+        defer a.free(info.content);
+        try std.testing.expectEqual(InputKind.clash_yaml, info.kind);
+
+        var res = try parseSubscription(a, buf.items, opts_fs);
+        defer res.deinit(a);
+        try std.testing.expectEqual(InputKind.clash_yaml, res.kind);
+        try std.testing.expectEqual(@as(usize, 1), res.nodes.items.len);
+        try std.testing.expectEqualStrings("demo", res.nodes.items[0].name);
+    }
+
+    // Long dns section (>8KB) before proxies must also be detected and parsed.
+    {
+        var buf = std.ArrayList(u8){};
+        defer buf.deinit(a);
+        try buf.appendSlice(a, "mode: rule\ndns:\n  enable: true\n  fake-ip-filter:\n");
+        var i: usize = 0;
+        while (i < 400) : (i += 1) {
+            try buf.appendSlice(a, "    - '*.internal-service-example.local'\n");
+        }
+        try buf.appendSlice(a,
+            \\proxies:
+            \\  - { name: 'after-dns', type: vless, server: example.org, port: 443, uuid: '123e4567-e89b-12d3-a456-426614174000' }
+            \\
+        );
+        try std.testing.expect(buf.items.len > 8192);
+        const info = try detectContentInfo(a, buf.items);
+        defer a.free(info.content);
+        try std.testing.expectEqual(InputKind.clash_yaml, info.kind);
+
+        var res = try parseSubscription(a, buf.items, opts_fs);
+        defer res.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), res.nodes.items.len);
+        try std.testing.expectEqualStrings("after-dns", res.nodes.items[0].name);
+    }
+
+    // Commented-out proxies or non-Clash proxies mapping must NOT be treated as Clash YAML.
+    {
+        const commented =
+            \\# mode: rule
+            \\# port: 7890
+            \\# proxies:
+            \\#   - name: fake
+            \\#     type: vless
+            \\#     server: example.org
+            \\#     port: 443
+            \\plain text body
+            \\
+        ;
+        try std.testing.expect(!looksLikeClashYaml(commented));
+        const info = try detectContentInfo(a, commented);
+        defer a.free(info.content);
+        try std.testing.expectEqual(InputKind.unknown, info.kind);
+    }
+    {
+        const non_clash =
+            \\proxies:
+            \\  http: http://127.0.0.1:8080
+            \\  https: http://127.0.0.1:8080
+            \\
+        ;
+        try std.testing.expect(!looksLikeClashYaml(non_clash));
+    }
 }

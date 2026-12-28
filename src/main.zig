@@ -4,7 +4,7 @@ const c_regex = @cImport({
     @cInclude("regex.h");
 });
 
-const app_version = "0.1.50";
+const app_version = "0.1.51";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -9906,31 +9906,88 @@ fn parseXdriveJsonDocumentsAlloc(
             if (vn == .array and vn.array.items.len > 0 and vn.array.items[0] == .object) break :blk vn.array.items[0].object;
             break :blk null;
         };
-        const address = if (vnext0) |vn| jsonFilledStr(vn.get("address")) else null;
-        const port = if (vnext0) |vn| jsonPortInt(vn.get("port")) else null;
+        const address = blk: {
+            if (settings) |s| {
+                if (jsonFilledStr(s.get("address"))) |a| break :blk a;
+            }
+            if (vnext0) |vn| break :blk jsonFilledStr(vn.get("address"));
+            break :blk null;
+        };
+        const port = blk: {
+            if (settings) |s| {
+                if (jsonPortInt(s.get("port"))) |p| break :blk p;
+            }
+            if (vnext0) |vn| break :blk jsonPortInt(vn.get("port"));
+            break :blk null;
+        };
         if (address == null or port == null) {
             try err_writer.print("第 {d} 个 XDRIVE 配置无效（地址或端口），本次导入已取消。\n", .{item_no});
             return error.InvalidXdriveItem;
         }
 
         const user0 = blk: {
-            const users = vnext0.?.get("users") orelse break :blk null;
-            if (users == .array and users.array.items.len > 0 and users.array.items[0] == .object) break :blk users.array.items[0].object;
+            if (vnext0) |vn| {
+                const users = vn.get("users") orelse break :blk null;
+                if (users == .array and users.array.items.len > 0 and users.array.items[0] == .object) break :blk users.array.items[0].object;
+            }
             break :blk null;
         };
-        const uid = if (user0) |u| jsonFilledStr(u.get("id")) else null;
-        const enc = if (user0) |u| jsonFilledStr(u.get("encryption")) else null;
-        const flow = if (user0) |u| (if (u.get("flow")) |fv| (if (fv == .string) fv.string else if (fv == .null) "" else "invalid") else "") else "";
+        const uid = blk: {
+            if (settings) |s| {
+                if (jsonFilledStr(s.get("id"))) |v| break :blk v;
+            }
+            if (user0) |u| break :blk jsonFilledStr(u.get("id"));
+            break :blk null;
+        };
+        const enc = blk: {
+            if (settings) |s| {
+                if (jsonFilledStr(s.get("encryption"))) |v| break :blk v;
+            }
+            if (user0) |u| break :blk jsonFilledStr(u.get("encryption"));
+            break :blk null;
+        };
+        const flow = blk: {
+            const fv_opt = if (settings != null and settings.?.get("flow") != null)
+                settings.?.get("flow")
+            else if (user0) |u|
+                u.get("flow")
+            else
+                null;
+            if (fv_opt) |fv| {
+                if (fv == .string) break :blk fv.string;
+                if (fv == .null) break :blk "";
+                break :blk "invalid";
+            }
+            break :blk "";
+        };
         if (uid == null or enc == null or std.mem.eql(u8, enc.?, "none") or flow.len > 0) {
             try err_writer.print("第 {d} 个 XDRIVE 配置无效（UUID、encryption 或 flow），本次导入已取消。\n", .{item_no});
             return error.InvalidXdriveItem;
         }
 
-        const mux = if (ob.get("mux")) |v| (if (v == .object) v.object else null) else null;
-        const mux_enabled = if (mux) |m| (if (m.get("enabled")) |ev| (ev == .bool and ev.bool) else false) else false;
-        const mux_udp = if (mux) |m| (if (m.get("xudpProxyUDP443")) |uv| (if (uv == .string) uv.string else "") else "") else "";
-        if (!mux_enabled or !jsonNonNegInt(mux.?.get("concurrency")) or !jsonNonNegInt(mux.?.get("xudpConcurrency")) or std.mem.eql(u8, mux_udp, "skip")) {
-            try err_writer.print("第 {d} 个 XDRIVE 配置无效（Mux），本次导入已取消。\n", .{item_no});
+        const mplex = if (settings) |s| (if (s.get("multiplex")) |v| (if (v == .object) v.object else null) else null) else null;
+        const legacy_mux = if (ob.get("mux")) |v| (if (v == .object) v.object else null) else null;
+        const mux_ok = blk: {
+            if (mplex) |mp| {
+                const udp443 = if (mp.get("xudpProxyUDP443")) |uv| (if (uv == .string) uv.string else "") else "";
+                if (!jsonNonNegInt(mp.get("maxInnerConns")) or !jsonNonNegInt(mp.get("xudpMaxInnerConns")) or std.mem.eql(u8, udp443, "skip")) {
+                    break :blk false;
+                }
+                break :blk true;
+            }
+            if (legacy_mux) |m| {
+                const mux_enabled = if (m.get("enabled")) |ev| (ev == .bool and ev.bool) else false;
+                const mux_udp = if (m.get("xudpProxyUDP443")) |uv| (if (uv == .string) uv.string else "") else "";
+                if (!mux_enabled or !jsonNonNegInt(m.get("concurrency")) or !jsonNonNegInt(m.get("xudpConcurrency")) or std.mem.eql(u8, mux_udp, "skip")) {
+                    break :blk false;
+                }
+                break :blk true;
+            }
+            // In Xray v26.12+, flat VLESS XDRIVE auto-enables Multiplex (maxInnerConns=128) when omitted.
+            break :blk vnext0 == null;
+        };
+        if (!mux_ok) {
+            try err_writer.print("第 {d} 个 XDRIVE 配置无效（Mux / Multiplex），本次导入已取消。\n", .{item_no});
             return error.InvalidXdriveItem;
         }
 
@@ -10090,6 +10147,16 @@ test "P2-4: parseXdriveJsonDocumentsAlloc validates S3 XDRIVE doc and rejects in
     defer res_filtered.deinit(a);
     try std.testing.expectEqual(@as(usize, 1), res_filtered.total_count);
     try std.testing.expectEqual(@as(usize, 0), res_filtered.kept_count);
+
+    // Xray v26.12+ flat settings + settings.multiplex XDRIVE doc
+    const flat_doc =
+        \\{"remarks":"FlatXdrive","outbound":{"protocol":"vless","settings":{"address":"flat.example.com","port":443,"id":"11111111-1111-1111-1111-111111111111","encryption":"mlkem768x25519plus.native.0rtt.abc","multiplex":{"maxInnerConns":128,"xudpMaxInnerConns":16,"xudpProxyUDP443":"reject"}},"streamSettings":{"network":"xdrive","security":"tls","xdriveSettings":{"service":"local","remoteFolder":"/tmp/xd"}}}}
+    ;
+    var res_flat = try parseXdriveJsonDocumentsAlloc(a, flat_doc, "grp_1234", "7", null, null, true, err_buf.writer(a));
+    defer res_flat.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), res_flat.total_count);
+    try std.testing.expectEqual(@as(usize, 1), res_flat.kept_count);
+    try std.testing.expect(std.mem.indexOf(u8, res_flat.lines[0], "\"name\":\"FlatXdrive\"") != null);
 
     const bad_doc = "{\"remarks\":\"Bad\",\"outbound\":{\"protocol\":\"vmess\"}}";
     try std.testing.expectError(error.InvalidXdriveItem, parseXdriveJsonDocumentsAlloc(a, bad_doc, "", "7", null, null, true, err_buf.writer(a)));

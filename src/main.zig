@@ -4,7 +4,7 @@ const c_regex = @cImport({
     @cInclude("regex.h");
 });
 
-const app_version = "0.1.53";
+const app_version = "0.1.54";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -179,6 +179,12 @@ const NormalizedNode = struct {
     finalmask: ?[]const u8 = null,
     hy2_ports: ?[]const u8 = null,
     hy2_hop_interval: ?u31 = null,
+    mieru_port_range: ?[]const u8 = null,
+    mieru_transport: ?[]const u8 = null,
+    mieru_mux: ?[]const u8 = null,
+    mieru_handshake: ?[]const u8 = null,
+    mieru_mtu: ?u16 = null,
+    mieru_tp: ?[]const u8 = null,
 
     group: ?[]const u8 = null,
     source_tag: ?[]const u8 = null,
@@ -218,6 +224,11 @@ const NormalizedNode = struct {
         if (self.xhttp_extra) |v| allocator.free(v);
         if (self.finalmask) |v| allocator.free(v);
         if (self.hy2_ports) |v| allocator.free(v);
+        if (self.mieru_port_range) |v| allocator.free(v);
+        if (self.mieru_transport) |v| allocator.free(v);
+        if (self.mieru_mux) |v| allocator.free(v);
+        if (self.mieru_handshake) |v| allocator.free(v);
+        if (self.mieru_tp) |v| allocator.free(v);
         if (self.group) |v| allocator.free(v);
         if (self.source_tag) |v| allocator.free(v);
         if (self.protocol) |v| allocator.free(v);
@@ -332,7 +343,13 @@ const ClashProxy = struct {
     server: ?[]u8 = null,
     port_text: ?[]u8 = null,
     ports: ?[]u8 = null,
+    port_range: ?[]u8 = null,
     hop_interval: ?[]u8 = null,
+    transport: ?[]u8 = null,
+    multiplexing: ?[]u8 = null,
+    handshake_mode: ?[]u8 = null,
+    mtu: ?[]u8 = null,
+    traffic_pattern: ?[]u8 = null,
     cipher: ?[]u8 = null,
     username: ?[]u8 = null,
     password: ?[]u8 = null,
@@ -388,7 +405,13 @@ const ClashProxy = struct {
         if (self.server) |v| allocator.free(v);
         if (self.port_text) |v| allocator.free(v);
         if (self.ports) |v| allocator.free(v);
+        if (self.port_range) |v| allocator.free(v);
         if (self.hop_interval) |v| allocator.free(v);
+        if (self.transport) |v| allocator.free(v);
+        if (self.multiplexing) |v| allocator.free(v);
+        if (self.handshake_mode) |v| allocator.free(v);
+        if (self.mtu) |v| allocator.free(v);
+        if (self.traffic_pattern) |v| allocator.free(v);
         if (self.cipher) |v| allocator.free(v);
         if (self.username) |v| allocator.free(v);
         if (self.password) |v| allocator.free(v);
@@ -625,6 +648,8 @@ fn diagnoseInvalidUriReason(allocator: std.mem.Allocator, line: []const u8, err:
         return "TUIC 链接缺少账号/密码或拥塞控制/UDP 中继参数无效";
     } else if (std.ascii.eqlIgnoreCase(scheme, "hysteria2") or std.ascii.eqlIgnoreCase(scheme, "hy2")) {
         return "Hysteria2 链接缺少密码或端口跳跃/mport 参数无效";
+    } else if (std.ascii.eqlIgnoreCase(scheme, "mieru") or std.ascii.eqlIgnoreCase(scheme, "mierus")) {
+        return "Mieru 链接缺少用户名/密码/端口或传输协议参数无效";
     }
     return "链接格式或必填参数无效";
 }
@@ -1135,6 +1160,7 @@ fn schemeSummaryKey(node: NormalizedNode) []const u8 {
     if (std.mem.eql(u8, node.scheme, "naive+https") or std.mem.eql(u8, node.scheme, "naive+quic")) return "naive";
     if (std.mem.eql(u8, node.scheme, "anytls")) return "anytls";
     if (std.mem.eql(u8, node.scheme, "socks") or std.mem.eql(u8, node.scheme, "socks5")) return "socks5";
+    if (std.mem.eql(u8, node.scheme, "mieru") or std.mem.eql(u8, node.scheme, "mierus")) return "mieru";
     return node.scheme;
 }
 
@@ -1152,6 +1178,7 @@ fn renderSummaryKey(node: CompareNode) []const u8 {
     if (std.mem.eql(u8, node.type_id, "7")) return "tuic";
     if (std.mem.eql(u8, node.type_id, "8")) return "hysteria2";
     if (std.mem.eql(u8, node.type_id, "9")) return "anytls";
+    if (std.mem.eql(u8, node.type_id, "11")) return "mieru";
     return "other";
 }
 
@@ -1475,7 +1502,7 @@ fn parseCompareNodeAlloc(allocator: std.mem.Allocator, line: []const u8, keep_ra
         },
         .name = name,
         .server = blk: {
-            const value = try firstJsonObjectTextAlloc(allocator, obj, &.{ "server", "hy2_server", "naive_server" });
+            const value = try firstJsonObjectTextAlloc(allocator, obj, &.{ "server", "hy2_server", "naive_server", "anytls_server", "mieru_server" });
             break :blk if (value) |text| text else try allocator.dupe(u8, "");
         },
         .type_id = blk: {
@@ -2002,6 +2029,7 @@ fn writeParseLogs(writer: anytype, nodes: []const NormalizedNode, level: LogLeve
     var tuic_count: usize = 0;
     var hy2_count: usize = 0;
     var anytls_count: usize = 0;
+    var mieru_count: usize = 0;
 
     for (nodes) |node| {
         if (std.mem.eql(u8, node.scheme, "ss")) ss_count += 1
@@ -2012,7 +2040,8 @@ fn writeParseLogs(writer: anytype, nodes: []const NormalizedNode, level: LogLeve
         else if (std.mem.eql(u8, node.scheme, "naive+https") or std.mem.eql(u8, node.scheme, "naive+quic")) naive_count += 1
         else if (std.mem.eql(u8, node.scheme, "tuic")) tuic_count += 1
         else if (std.mem.eql(u8, node.scheme, "hy2") or std.mem.eql(u8, node.scheme, "hysteria2")) hy2_count += 1
-        else if (std.mem.eql(u8, node.scheme, "anytls")) anytls_count += 1;
+        else if (std.mem.eql(u8, node.scheme, "anytls")) anytls_count += 1
+        else if (std.mem.eql(u8, node.scheme, "mieru") or std.mem.eql(u8, node.scheme, "mierus")) mieru_count += 1;
     }
 
     try writer.print("SUMMARY\tTOTAL\t{d}\n", .{nodes.len});
@@ -2025,6 +2054,7 @@ fn writeParseLogs(writer: anytype, nodes: []const NormalizedNode, level: LogLeve
     if (tuic_count > 0) try writer.print("SUMMARY\tTUIC\t{d}\n", .{tuic_count});
     if (hy2_count > 0) try writer.print("SUMMARY\tHY2\t{d}\n", .{hy2_count});
     if (anytls_count > 0) try writer.print("SUMMARY\tANYTLS\t{d}\n", .{anytls_count});
+    if (mieru_count > 0) try writer.print("SUMMARY\tMIERU\t{d}\n", .{mieru_count});
 
     if (level != .verbose) return;
     for (nodes) |node| {
@@ -2680,6 +2710,30 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
         try jsonFieldString(writer, &first, "xray_prot", "socks");
         try jsonFieldString(writer, &first, "xray_use_json", "1");
         try jsonFieldString(writer, &first, "xray_json", socks_json_b64);
+    } else if (std.mem.eql(u8, node.scheme, "mieru") or std.mem.eql(u8, node.scheme, "mierus")) {
+        const group_hash = try makeGroupHashAlloc(allocator, node, options);
+        defer if (group_hash) |v| allocator.free(v);
+
+        try jsonFieldMaybeString(writer, &first, "group", group_hash);
+        try jsonFieldString(writer, &first, "mode", node_mode);
+        try jsonFieldString(writer, &first, "name", node.name);
+        try jsonFieldString(writer, &first, "type", "11");
+        try jsonFieldString(writer, &first, "mieru_server", node.server);
+        if (node.mieru_port_range) |pr| {
+            try jsonFieldString(writer, &first, "mieru_port", pr);
+        } else {
+            try jsonFieldPort(writer, &first, "mieru_port", node.port);
+        }
+        try jsonFieldString(writer, &first, "mieru_transport", node.mieru_transport orelse "TCP");
+        try jsonFieldMaybeString(writer, &first, "mieru_user", node.username);
+        try jsonFieldMaybeString(writer, &first, "mieru_pass", node.password);
+        try jsonFieldString(writer, &first, "mieru_mux", node.mieru_mux orelse "MULTIPLEXING_LOW");
+        try jsonFieldString(writer, &first, "mieru_handshake", node.mieru_handshake orelse "HANDSHAKE_STANDARD");
+        if (node.mieru_mtu) |mtu| {
+            var mtu_buf: [10]u8 = undefined;
+            try jsonFieldString(writer, &first, "mieru_mtu", try std.fmt.bufPrint(&mtu_buf, "{d}", .{mtu}));
+        }
+        try jsonFieldMaybeString(writer, &first, "mieru_tp", node.mieru_tp);
     } else {
         return null;
     }
@@ -3151,6 +3205,29 @@ fn parseSubscription(allocator: std.mem.Allocator, raw: []const u8, options: Opt
                     try result.xdrive_skips.append(allocator, notice);
                     if (notice.missing.count() != 0) result.invalid_lines += 1 else result.ignored_lines += 1;
                     continue;
+                }
+
+                if (detectScheme(line)) |line_scheme| {
+                    if (std.ascii.eqlIgnoreCase(line_scheme, "mierus") or std.ascii.eqlIgnoreCase(line_scheme, "mieru")) {
+                        var multi = std.ArrayList(NormalizedNode){};
+                        defer {
+                            for (multi.items) |*n| n.deinit(allocator);
+                            multi.deinit(allocator);
+                        }
+                        parseMieruMulti(allocator, line_scheme, line, options, &multi) catch |err| switch (err) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            else => {
+                                result.invalid_lines += 1;
+                                result.recordInvalidNotice(allocator, line_number, line, err);
+                                continue;
+                            },
+                        };
+                        while (multi.items.len > 0) {
+                            const owned = multi.orderedRemove(0);
+                            try result.addOwnedNode(allocator, owned);
+                        }
+                        continue;
+                    }
                 }
 
                 const node = parseLine(allocator, line, options) catch |err| switch (err) {
@@ -4452,8 +4529,32 @@ fn assignClashProxyScalar(allocator: std.mem.Allocator, proxy: *ClashProxy, sect
                 setOwnedOptionalString(allocator, &proxy.ports, value);
                 return;
             }
+            if (stringEqualsIgnoreCase(key, "port-range") or stringEqualsIgnoreCase(key, "port_range") or stringEqualsIgnoreCase(key, "portRange")) {
+                setOwnedOptionalString(allocator, &proxy.port_range, value);
+                return;
+            }
             if (stringEqualsIgnoreCase(key, "hop-interval") or stringEqualsIgnoreCase(key, "hop_interval") or stringEqualsIgnoreCase(key, "hopInterval")) {
                 setOwnedOptionalString(allocator, &proxy.hop_interval, value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "transport")) {
+                setOwnedOptionalString(allocator, &proxy.transport, value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "multiplexing")) {
+                setOwnedOptionalString(allocator, &proxy.multiplexing, value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "handshake-mode") or stringEqualsIgnoreCase(key, "handshake_mode") or stringEqualsIgnoreCase(key, "handshakeMode")) {
+                setOwnedOptionalString(allocator, &proxy.handshake_mode, value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "mtu")) {
+                setOwnedOptionalString(allocator, &proxy.mtu, value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "traffic-pattern") or stringEqualsIgnoreCase(key, "traffic_pattern") or stringEqualsIgnoreCase(key, "trafficPattern")) {
+                setOwnedOptionalString(allocator, &proxy.traffic_pattern, value);
                 return;
             }
             if (stringEqualsIgnoreCase(key, "cipher")) {
@@ -5068,6 +5169,42 @@ fn clashProxyToNormalizedNode(allocator: std.mem.Allocator, proxy: ClashProxy, o
         return node;
     }
 
+    if (stringEqualsIgnoreCase(proxy_type, "mieru")) {
+        const username = proxy.username orelse return error.InvalidUri;
+        const password = proxy.password orelse return error.InvalidUri;
+        if (username.len == 0 or username.len > 64 or password.len == 0 or password.len > 64) return error.InvalidUri;
+        const transport = try normalizeMieruTransport(proxy.transport orelse "TCP");
+        const parsed_port = if (proxy.port_range) |pr| blk: {
+            if (pr.len > 0) break :blk try parseMieruPortOrRange(allocator, pr);
+            const pt = proxy.port_text orelse return error.InvalidUri;
+            break :blk try parseMieruPortOrRange(allocator, pt);
+        } else blk: {
+            const pt = proxy.port_text orelse return error.InvalidUri;
+            break :blk try parseMieruPortOrRange(allocator, pt);
+        };
+        errdefer if (parsed_port.range) |r| allocator.free(r);
+
+        var node = try baseNode(allocator, "mieru", name, server, parsed_port.first_port, options);
+        errdefer node.deinit(allocator);
+        node.username = try allocator.dupe(u8, username);
+        node.password = try allocator.dupe(u8, password);
+        node.mieru_transport = try allocator.dupe(u8, transport);
+        node.mieru_port_range = parsed_port.range;
+        if (proxy.multiplexing) |m| {
+            if (m.len > 0) node.mieru_mux = try allocator.dupe(u8, try normalizeMieruMux(m));
+        }
+        if (proxy.handshake_mode) |h| {
+            if (h.len > 0) node.mieru_handshake = try allocator.dupe(u8, try normalizeMieruHandshake(h));
+        }
+        if (proxy.mtu) |raw_mtu| {
+            if (raw_mtu.len > 0) node.mieru_mtu = try parseMieruMtu(raw_mtu);
+        }
+        if (proxy.traffic_pattern) |tp| {
+            if (tp.len > 0) node.mieru_tp = try allocator.dupe(u8, tp);
+        }
+        return node;
+    }
+
     const port_text = proxy.port_text orelse return error.InvalidUri;
     const port = std.fmt.parseInt(u16, port_text, 10) catch return error.InvalidUri;
     if (port == 0) return error.InvalidUri;
@@ -5308,6 +5445,8 @@ fn parseLine(allocator: std.mem.Allocator, line: []const u8, options: Options) !
     if (std.ascii.eqlIgnoreCase(scheme, "anytls")) return parseAnyTls(allocator, line, options);
     if (std.ascii.eqlIgnoreCase(scheme, "socks5")) return parseSocks5(allocator, "socks5", line, options);
     if (std.ascii.eqlIgnoreCase(scheme, "socks")) return parseSocks5(allocator, "socks", line, options);
+    if (std.ascii.eqlIgnoreCase(scheme, "mierus")) return parseMieruSingle(allocator, "mierus", line, options);
+    if (std.ascii.eqlIgnoreCase(scheme, "mieru")) return parseMieruSingle(allocator, "mieru", line, options);
     return error.UnsupportedScheme;
 }
 
@@ -6092,6 +6231,522 @@ fn parseAnyTls(allocator: std.mem.Allocator, line: []const u8, options: Options)
     return node;
 }
 
+const MieruPortParsed = struct {
+    first_port: u16,
+    range: ?[]u8,
+};
+
+fn parseMieruPortOrRange(allocator: std.mem.Allocator, raw: []const u8) !MieruPortParsed {
+    const trimmed = std.mem.trim(u8, raw, " \t");
+    if (trimmed.len == 0) return error.InvalidUri;
+    if (std.mem.indexOfScalar(u8, trimmed, '-')) |dash| {
+        const a_str = std.mem.trim(u8, trimmed[0..dash], " \t");
+        const b_str = std.mem.trim(u8, trimmed[dash + 1 ..], " \t");
+        if (std.mem.indexOfScalar(u8, b_str, '-') != null) return error.InvalidUri;
+        const a = try parsePort(a_str);
+        const b = try parsePort(b_str);
+        if (a > b) return error.InvalidUri;
+        if (a == b) return .{ .first_port = a, .range = null };
+        const norm = try std.fmt.allocPrint(allocator, "{d}-{d}", .{ a, b });
+        return .{ .first_port = a, .range = norm };
+    }
+    const p = try parsePort(trimmed);
+    return .{ .first_port = p, .range = null };
+}
+
+fn normalizeMieruTransport(raw: []const u8) ![]const u8 {
+    const s = std.mem.trim(u8, raw, " \t");
+    if (s.len == 0 or std.ascii.eqlIgnoreCase(s, "TCP")) return "TCP";
+    if (std.ascii.eqlIgnoreCase(s, "UDP")) return "UDP";
+    return error.InvalidUri;
+}
+
+fn normalizeMieruMux(raw: []const u8) ![]const u8 {
+    const s = std.mem.trim(u8, raw, " \t");
+    if (s.len == 0 or std.ascii.eqlIgnoreCase(s, "MULTIPLEXING_DEFAULT") or std.ascii.eqlIgnoreCase(s, "DEFAULT")) return "MULTIPLEXING_LOW";
+    if (std.ascii.eqlIgnoreCase(s, "OFF") or std.ascii.eqlIgnoreCase(s, "MULTIPLEXING_OFF")) return "MULTIPLEXING_OFF";
+    if (std.ascii.eqlIgnoreCase(s, "LOW") or std.ascii.eqlIgnoreCase(s, "MULTIPLEXING_LOW")) return "MULTIPLEXING_LOW";
+    if (std.ascii.eqlIgnoreCase(s, "MIDDLE") or std.ascii.eqlIgnoreCase(s, "MULTIPLEXING_MIDDLE")) return "MULTIPLEXING_MIDDLE";
+    if (std.ascii.eqlIgnoreCase(s, "HIGH") or std.ascii.eqlIgnoreCase(s, "MULTIPLEXING_HIGH")) return "MULTIPLEXING_HIGH";
+    return error.InvalidUri;
+}
+
+fn normalizeMieruHandshake(raw: []const u8) ![]const u8 {
+    const s = std.mem.trim(u8, raw, " \t");
+    if (s.len == 0 or std.ascii.eqlIgnoreCase(s, "HANDSHAKE_DEFAULT") or std.ascii.eqlIgnoreCase(s, "DEFAULT")) return "HANDSHAKE_STANDARD";
+    if (std.ascii.eqlIgnoreCase(s, "STANDARD") or std.ascii.eqlIgnoreCase(s, "HANDSHAKE_STANDARD")) return "HANDSHAKE_STANDARD";
+    if (std.ascii.eqlIgnoreCase(s, "NO_WAIT") or std.ascii.eqlIgnoreCase(s, "NOWAIT") or std.ascii.eqlIgnoreCase(s, "HANDSHAKE_NO_WAIT")) return "HANDSHAKE_NO_WAIT";
+    return error.InvalidUri;
+}
+
+fn parseMieruMtu(raw: []const u8) !u16 {
+    const s = std.mem.trim(u8, raw, " \t");
+    const v = std.fmt.parseInt(u16, s, 10) catch return error.InvalidUri;
+    if (v < 1280 or v > 1500) return error.InvalidUri;
+    return v;
+}
+
+fn collectQueryValuesAlloc(allocator: std.mem.Allocator, query: []const u8, target_key: []const u8) !std.ArrayList([]u8) {
+    var values = std.ArrayList([]u8){};
+    errdefer {
+        for (values.items) |v| allocator.free(v);
+        values.deinit(allocator);
+    }
+    var pairs = std.mem.splitScalar(u8, query, '&');
+    while (pairs.next()) |pair| {
+        if (pair.len == 0) continue;
+        const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+        const key = pair[0..eq];
+        if (!std.ascii.eqlIgnoreCase(key, target_key)) continue;
+        const decoded = try urlDecodeAlloc(allocator, pair[eq + 1 ..]);
+        try values.append(allocator, decoded);
+    }
+    return values;
+}
+
+const ProtoReader = struct {
+    data: []const u8,
+    pos: usize = 0,
+
+    fn readVarint(self: *ProtoReader) !u64 {
+        var result: u64 = 0;
+        var shift: u6 = 0;
+        while (self.pos < self.data.len) {
+            const b = self.data[self.pos];
+            self.pos += 1;
+            result |= @as(u64, b & 0x7f) << shift;
+            if ((b & 0x80) == 0) return result;
+            if (shift >= 63) return error.InvalidUri;
+            shift += 7;
+        }
+        return error.InvalidUri;
+    }
+
+    fn readBytes(self: *ProtoReader) ![]const u8 {
+        const len_u64 = try self.readVarint();
+        if (len_u64 > self.data.len - self.pos) return error.InvalidUri;
+        const len: usize = @intCast(len_u64);
+        const out = self.data[self.pos .. self.pos + len];
+        self.pos += len;
+        return out;
+    }
+
+    fn skipField(self: *ProtoReader, wire_type: u3) !void {
+        switch (wire_type) {
+            0 => _ = try self.readVarint(),
+            1 => {
+                if (self.data.len - self.pos < 8) return error.InvalidUri;
+                self.pos += 8;
+            },
+            2 => _ = try self.readBytes(),
+            5 => {
+                if (self.data.len - self.pos < 4) return error.InvalidUri;
+                self.pos += 4;
+            },
+            else => return error.InvalidUri,
+        }
+    }
+};
+
+const MieruProtoBinding = struct {
+    port: u16 = 0,
+    port_range: ?[]const u8 = null,
+    transport: []const u8 = "",
+};
+
+const MieruProtoServer = struct {
+    host: []const u8 = "",
+    bindings: std.ArrayList(MieruProtoBinding) = .{},
+
+    fn deinit(self: *MieruProtoServer, allocator: std.mem.Allocator) void {
+        self.bindings.deinit(allocator);
+    }
+};
+
+fn parseMieruProtoConfig(
+    allocator: std.mem.Allocator,
+    raw_b64: []const u8,
+    line: []const u8,
+    options: Options,
+    out: *std.ArrayList(NormalizedNode),
+) !void {
+    const decoded = decodeBase64SmartAlloc(allocator, raw_b64) catch return error.InvalidBase64;
+    defer allocator.free(decoded);
+
+    var profile_slices = std.ArrayList([]const u8){};
+    defer profile_slices.deinit(allocator);
+    var active_profile: []const u8 = "";
+
+    var r = ProtoReader{ .data = decoded };
+    while (r.pos < r.data.len) {
+        const tag = try r.readVarint();
+        const field_num = tag >> 3;
+        const wire_type: u3 = @intCast(tag & 0x7);
+        if (field_num == 1 and wire_type == 2) {
+            try profile_slices.append(allocator, try r.readBytes());
+        } else if (field_num == 2 and wire_type == 2) {
+            active_profile = try r.readBytes();
+        } else {
+            try r.skipField(wire_type);
+        }
+    }
+    if (profile_slices.items.len == 0) return error.InvalidUri;
+
+    var chosen_profile: []const u8 = profile_slices.items[0];
+    if (active_profile.len > 0) {
+        for (profile_slices.items) |ps| {
+            var pr = ProtoReader{ .data = ps };
+            while (pr.pos < pr.data.len) {
+                const tag = try pr.readVarint();
+                const fn_num = tag >> 3;
+                const wt: u3 = @intCast(tag & 0x7);
+                if (fn_num == 1 and wt == 2) {
+                    const pname = try pr.readBytes();
+                    if (std.mem.eql(u8, pname, active_profile)) {
+                        chosen_profile = ps;
+                    }
+                    break;
+                } else {
+                    try pr.skipField(wt);
+                }
+            }
+        }
+    }
+
+    var profile_name: []const u8 = "";
+    var username: []const u8 = "";
+    var password: []const u8 = "";
+    var mtu_opt: ?u16 = null;
+    var mux_opt: ?[]const u8 = null;
+    var hs_opt: ?[]const u8 = null;
+    var tp_bytes: ?[]const u8 = null;
+    var servers = std.ArrayList(MieruProtoServer){};
+    defer {
+        for (servers.items) |*s| s.deinit(allocator);
+        servers.deinit(allocator);
+    }
+
+    var pr = ProtoReader{ .data = chosen_profile };
+    while (pr.pos < pr.data.len) {
+        const tag = try pr.readVarint();
+        const field_num = tag >> 3;
+        const wire_type: u3 = @intCast(tag & 0x7);
+        if (field_num == 1 and wire_type == 2) {
+            profile_name = try pr.readBytes();
+        } else if (field_num == 2 and wire_type == 2) {
+            var ur = ProtoReader{ .data = try pr.readBytes() };
+            while (ur.pos < ur.data.len) {
+                const utag = try ur.readVarint();
+                const ufn = utag >> 3;
+                const uwt: u3 = @intCast(utag & 0x7);
+                if (ufn == 1 and uwt == 2) {
+                    username = try ur.readBytes();
+                } else if (ufn == 2 and uwt == 2) {
+                    password = try ur.readBytes();
+                } else {
+                    try ur.skipField(uwt);
+                }
+            }
+        } else if (field_num == 3 and wire_type == 2) {
+            var srv = MieruProtoServer{};
+            errdefer srv.deinit(allocator);
+            var sr = ProtoReader{ .data = try pr.readBytes() };
+            while (sr.pos < sr.data.len) {
+                const stag = try sr.readVarint();
+                const sfn = stag >> 3;
+                const swt: u3 = @intCast(stag & 0x7);
+                if ((sfn == 1 or sfn == 2) and swt == 2) {
+                    const h = try sr.readBytes();
+                    if (h.len > 0) srv.host = h;
+                } else if (sfn == 3 and swt == 2) {
+                    var b = MieruProtoBinding{};
+                    var br = ProtoReader{ .data = try sr.readBytes() };
+                    while (br.pos < br.data.len) {
+                        const btag = try br.readVarint();
+                        const bfn = btag >> 3;
+                        const bwt: u3 = @intCast(btag & 0x7);
+                        if (bfn == 1 and bwt == 0) {
+                            const pv = try br.readVarint();
+                            if (pv < 1 or pv > 65535) return error.InvalidUri;
+                            b.port = @intCast(pv);
+                        } else if (bfn == 2 and bwt == 0) {
+                            const tv = try br.readVarint();
+                            b.transport = switch (tv) {
+                                1 => "UDP",
+                                2 => "TCP",
+                                else => return error.InvalidUri,
+                            };
+                        } else if (bfn == 3 and bwt == 2) {
+                            b.port_range = try br.readBytes();
+                        } else {
+                            try br.skipField(bwt);
+                        }
+                    }
+                    if (b.transport.len == 0) return error.InvalidUri;
+                    if (b.port == 0 and (b.port_range == null or b.port_range.?.len == 0)) return error.InvalidUri;
+                    try srv.bindings.append(allocator, b);
+                } else {
+                    try sr.skipField(swt);
+                }
+            }
+            if (srv.host.len > 0 and srv.bindings.items.len > 0) {
+                try servers.append(allocator, srv);
+            } else {
+                srv.deinit(allocator);
+            }
+        } else if (field_num == 4 and wire_type == 0) {
+            const mv = try pr.readVarint();
+            if (mv != 0) {
+                if (mv < 1280 or mv > 1500) return error.InvalidUri;
+                mtu_opt = @intCast(mv);
+            }
+        } else if (field_num == 5 and wire_type == 2) {
+            var mr = ProtoReader{ .data = try pr.readBytes() };
+            while (mr.pos < mr.data.len) {
+                const mtag = try mr.readVarint();
+                const mfn = mtag >> 3;
+                const mwt: u3 = @intCast(mtag & 0x7);
+                if (mfn == 1 and mwt == 0) {
+                    const lv = try mr.readVarint();
+                    mux_opt = switch (lv) {
+                        1 => "MULTIPLEXING_OFF",
+                        2 => "MULTIPLEXING_LOW",
+                        3 => "MULTIPLEXING_MIDDLE",
+                        4 => "MULTIPLEXING_HIGH",
+                        else => "MULTIPLEXING_LOW",
+                    };
+                } else {
+                    try mr.skipField(mwt);
+                }
+            }
+        } else if (field_num == 6 and wire_type == 0) {
+            const hv = try pr.readVarint();
+            hs_opt = switch (hv) {
+                2 => "HANDSHAKE_NO_WAIT",
+                else => "HANDSHAKE_STANDARD",
+            };
+        } else if (field_num == 7 and wire_type == 2) {
+            const tb = try pr.readBytes();
+            if (tb.len > 0) tp_bytes = tb;
+        } else {
+            try pr.skipField(wire_type);
+        }
+    }
+
+    if (username.len == 0 or username.len > 64 or password.len == 0 or password.len > 64) return error.InvalidUri;
+    var total_bindings: usize = 0;
+    for (servers.items) |srv| total_bindings += srv.bindings.items.len;
+    if (total_bindings == 0) return error.InvalidUri;
+
+    const tp_b64 = if (tp_bytes) |tb| try base64EncodeAlloc(allocator, tb) else null;
+    defer if (tp_b64) |v| allocator.free(v);
+
+    for (servers.items) |srv| {
+        for (srv.bindings.items) |b| {
+            const parsed_port = if (b.port_range) |pr_str| blk: {
+                if (pr_str.len > 0) break :blk try parseMieruPortOrRange(allocator, pr_str);
+                break :blk MieruPortParsed{ .first_port = b.port, .range = null };
+            } else MieruPortParsed{ .first_port = b.port, .range = null };
+            errdefer if (parsed_port.range) |rv| allocator.free(rv);
+
+            const base_name = if (profile_name.len > 0) profile_name else srv.host;
+            var pbuf: [8]u8 = undefined;
+            const port_label = if (parsed_port.range) |rv| rv else try std.fmt.bufPrint(&pbuf, "{d}", .{parsed_port.first_port});
+            const node_name = if (total_bindings > 1)
+                try std.fmt.allocPrint(allocator, "{s}:{s}/{s}", .{ base_name, port_label, b.transport })
+            else
+                try allocator.dupe(u8, base_name);
+            defer allocator.free(node_name);
+
+            var node = try baseNode(allocator, "mieru", node_name, srv.host, parsed_port.first_port, options);
+            errdefer node.deinit(allocator);
+            node.username = try allocator.dupe(u8, username);
+            node.password = try allocator.dupe(u8, password);
+            node.mieru_transport = try allocator.dupe(u8, b.transport);
+            node.mieru_port_range = parsed_port.range;
+            if (mux_opt) |mv| node.mieru_mux = try allocator.dupe(u8, mv);
+            if (hs_opt) |hv| node.mieru_handshake = try allocator.dupe(u8, hv);
+            if (mtu_opt) |mtu| node.mieru_mtu = mtu;
+            if (tp_b64) |tpv| node.mieru_tp = try allocator.dupe(u8, tpv);
+            if (options.include_raw) node.raw_uri = try allocator.dupe(u8, line);
+            try out.append(allocator, node);
+        }
+    }
+}
+
+fn parseMieruMulti(
+    allocator: std.mem.Allocator,
+    scheme: []const u8,
+    line: []const u8,
+    options: Options,
+    out: *std.ArrayList(NormalizedNode),
+) !void {
+    const body = try requireBody(line, scheme);
+    const parts = splitFragment(body);
+    const query_main = splitQuery(parts.before);
+    const authority = std.mem.trimRight(u8, query_main.before, "/");
+
+    // Official mieru:// base64 protobuf format (no '@' and no '?')
+    if (std.ascii.eqlIgnoreCase(scheme, "mieru") and
+        std.mem.indexOfScalar(u8, authority, '@') == null and
+        query_main.query.len == 0)
+    {
+        return parseMieruProtoConfig(allocator, authority, line, options, out);
+    }
+
+    const at = std.mem.lastIndexOfScalar(u8, authority, '@') orelse return error.InvalidUri;
+    const userinfo = authority[0..at];
+    const hostport = authority[at + 1 ..];
+    const colon = std.mem.indexOfScalar(u8, userinfo, ':') orelse return error.InvalidUri;
+    const username = try urlDecodeAlloc(allocator, userinfo[0..colon]);
+    defer allocator.free(username);
+    const password = try urlDecodeAlloc(allocator, userinfo[colon + 1 ..]);
+    defer allocator.free(password);
+    if (username.len == 0 or username.len > 64 or password.len == 0 or password.len > 64) return error.InvalidUri;
+
+    // Host may omit port (official mierus:// passes port=&protocol= in query) or include :port.
+    var host: []const u8 = "";
+    var auth_port_text: []const u8 = "";
+    if (hostport.len == 0) return error.InvalidUri;
+    if (hostport[0] == '[') {
+        const close = std.mem.indexOfScalar(u8, hostport, ']') orelse return error.InvalidUri;
+        host = hostport[1..close];
+        if (close + 1 < hostport.len) {
+            if (hostport[close + 1] != ':') return error.InvalidUri;
+            auth_port_text = hostport[close + 2 ..];
+        }
+    } else if (std.mem.lastIndexOfScalar(u8, hostport, ':')) |cidx| {
+        if (std.mem.indexOfScalar(u8, hostport[0..cidx], ':') != null) {
+            // Bare IPv6 without port
+            host = hostport;
+        } else {
+            host = hostport[0..cidx];
+            auth_port_text = hostport[cidx + 1 ..];
+        }
+    } else {
+        host = hostport;
+    }
+    if (host.len == 0) return error.InvalidUri;
+
+    const profile_q = try queryValueAlloc(allocator, query_main.query, "profile");
+    defer if (profile_q) |v| allocator.free(v);
+    const base_name = if (parts.fragment.len > 0)
+        try urlDecodeAlloc(allocator, parts.fragment)
+    else if (profile_q != null and profile_q.?.len > 0)
+        try allocator.dupe(u8, profile_q.?)
+    else
+        try allocator.dupe(u8, host);
+    defer allocator.free(base_name);
+
+    const mux_raw = try queryValueAlloc(allocator, query_main.query, "multiplexing");
+    defer if (mux_raw) |v| allocator.free(v);
+    const mux_norm = if (mux_raw) |v| (if (v.len > 0) try normalizeMieruMux(v) else null) else null;
+
+    var hs_raw = try queryValueAlloc(allocator, query_main.query, "handshake-mode");
+    if (hs_raw == null) hs_raw = try queryValueAlloc(allocator, query_main.query, "handshakeMode");
+    defer if (hs_raw) |v| allocator.free(v);
+    const hs_norm = if (hs_raw) |v| (if (v.len > 0) try normalizeMieruHandshake(v) else null) else null;
+
+    const mtu_raw = try queryValueAlloc(allocator, query_main.query, "mtu");
+    defer if (mtu_raw) |v| allocator.free(v);
+    const mtu_val: ?u16 = if (mtu_raw) |v| (if (v.len > 0) try parseMieruMtu(v) else null) else null;
+
+    var tp_raw = try queryValueAlloc(allocator, query_main.query, "traffic-pattern");
+    if (tp_raw == null) tp_raw = try queryValueAlloc(allocator, query_main.query, "trafficPattern");
+    defer if (tp_raw) |v| allocator.free(v);
+
+    var port_list = try collectQueryValuesAlloc(allocator, query_main.query, "port");
+    defer {
+        for (port_list.items) |v| allocator.free(v);
+        port_list.deinit(allocator);
+    }
+    var proto_list = try collectQueryValuesAlloc(allocator, query_main.query, "protocol");
+    defer {
+        for (proto_list.items) |v| allocator.free(v);
+        proto_list.deinit(allocator);
+    }
+
+    if (port_list.items.len > 0) {
+        if (proto_list.items.len == 0) {
+            // Allow ?port=8443&transport=TCP fallback when only 1 port is present
+            const tr_q = try queryValueAlloc(allocator, query_main.query, "transport");
+            defer if (tr_q) |v| allocator.free(v);
+            if (port_list.items.len != 1) return error.InvalidUri;
+            try proto_list.append(allocator, try allocator.dupe(u8, tr_q orelse "TCP"));
+        }
+        if (port_list.items.len != proto_list.items.len) return error.InvalidUri;
+
+        for (port_list.items, 0..) |p_str, idx| {
+            const tr = try normalizeMieruTransport(proto_list.items[idx]);
+            const parsed_port = try parseMieruPortOrRange(allocator, p_str);
+            errdefer if (parsed_port.range) |rv| allocator.free(rv);
+
+            var pbuf: [8]u8 = undefined;
+            const port_label = if (parsed_port.range) |rv| rv else try std.fmt.bufPrint(&pbuf, "{d}", .{parsed_port.first_port});
+            const node_name = if (port_list.items.len > 1)
+                try std.fmt.allocPrint(allocator, "{s}:{s}/{s}", .{ base_name, port_label, tr })
+            else
+                try allocator.dupe(u8, base_name);
+            defer allocator.free(node_name);
+
+            var node = try baseNode(allocator, "mieru", node_name, host, parsed_port.first_port, options);
+            errdefer node.deinit(allocator);
+            node.username = try allocator.dupe(u8, username);
+            node.password = try allocator.dupe(u8, password);
+            node.mieru_transport = try allocator.dupe(u8, tr);
+            node.mieru_port_range = parsed_port.range;
+            if (mux_norm) |mv| node.mieru_mux = try allocator.dupe(u8, mv);
+            if (hs_norm) |hv| node.mieru_handshake = try allocator.dupe(u8, hv);
+            if (mtu_val) |mv| node.mieru_mtu = mv;
+            if (tp_raw) |tv| {
+                if (tv.len > 0) node.mieru_tp = try allocator.dupe(u8, tv);
+            }
+            if (options.include_raw) node.raw_uri = try allocator.dupe(u8, line);
+            try out.append(allocator, node);
+        }
+        return;
+    }
+
+    // Convenience URI format: mieru[s]://user:pass@host:port?transport=TCP&port-range=...#remark
+    const pr_q = try queryValueAlloc(allocator, query_main.query, "port-range");
+    defer if (pr_q) |v| allocator.free(v);
+    const port_src = if (pr_q != null and pr_q.?.len > 0) pr_q.? else auth_port_text;
+    if (port_src.len == 0) return error.InvalidUri;
+    const parsed_port = try parseMieruPortOrRange(allocator, port_src);
+    errdefer if (parsed_port.range) |rv| allocator.free(rv);
+
+    var tr_raw = try queryValueAlloc(allocator, query_main.query, "transport");
+    if (tr_raw == null and proto_list.items.len > 0) tr_raw = try allocator.dupe(u8, proto_list.items[0]);
+    defer if (tr_raw) |v| allocator.free(v);
+    const tr = try normalizeMieruTransport(tr_raw orelse "TCP");
+
+    var node = try baseNode(allocator, "mieru", base_name, host, parsed_port.first_port, options);
+    errdefer node.deinit(allocator);
+    node.username = try allocator.dupe(u8, username);
+    node.password = try allocator.dupe(u8, password);
+    node.mieru_transport = try allocator.dupe(u8, tr);
+    node.mieru_port_range = parsed_port.range;
+    if (mux_norm) |mv| node.mieru_mux = try allocator.dupe(u8, mv);
+    if (hs_norm) |hv| node.mieru_handshake = try allocator.dupe(u8, hv);
+    if (mtu_val) |mv| node.mieru_mtu = mv;
+    if (tp_raw) |tv| {
+        if (tv.len > 0) node.mieru_tp = try allocator.dupe(u8, tv);
+    }
+    if (options.include_raw) node.raw_uri = try allocator.dupe(u8, line);
+    try out.append(allocator, node);
+}
+
+fn parseMieruSingle(allocator: std.mem.Allocator, scheme: []const u8, line: []const u8, options: Options) !NormalizedNode {
+    var nodes = std.ArrayList(NormalizedNode){};
+    defer {
+        for (nodes.items) |*n| n.deinit(allocator);
+        nodes.deinit(allocator);
+    }
+    try parseMieruMulti(allocator, scheme, line, options, &nodes);
+    if (nodes.items.len == 0) return error.InvalidUri;
+    return nodes.orderedRemove(0);
+}
+
 fn baseNode(allocator: std.mem.Allocator, scheme: []const u8, name: []const u8, server: []const u8, port: u16, options: Options) !NormalizedNode {
     var node = NormalizedNode{
         .scheme = try allocator.dupe(u8, scheme),
@@ -6429,7 +7084,7 @@ const ClashProxyProbe = struct {
             self.has_name = true;
         } else if (stringEqualsIgnoreCase(key, "server")) {
             self.has_server = true;
-        } else if (stringEqualsIgnoreCase(key, "port") or stringEqualsIgnoreCase(key, "ports")) {
+        } else if (stringEqualsIgnoreCase(key, "port") or stringEqualsIgnoreCase(key, "ports") or stringEqualsIgnoreCase(key, "port-range")) {
             self.has_port = true;
         }
     }
@@ -6628,7 +7283,9 @@ fn isSupportedScheme(scheme: []const u8) bool {
         std.ascii.eqlIgnoreCase(scheme, "hysteria2") or
         std.ascii.eqlIgnoreCase(scheme, "anytls") or
         std.ascii.eqlIgnoreCase(scheme, "socks5") or
-        std.ascii.eqlIgnoreCase(scheme, "socks");
+        std.ascii.eqlIgnoreCase(scheme, "socks") or
+        std.ascii.eqlIgnoreCase(scheme, "mieru") or
+        std.ascii.eqlIgnoreCase(scheme, "mierus");
 }
 
 fn looksLikeTextError(input: []const u8) bool {
@@ -9062,6 +9719,7 @@ fn fancyssTypePrefix(type_id: []const u8, xray_prot: []const u8) []const u8 {
     if (std.mem.eql(u8, type_id, "7")) return "🟫tuic节点：";
     if (std.mem.eql(u8, type_id, "8")) return "🟤hysteria2节点：";
     if (std.mem.eql(u8, type_id, "9")) return "🟨AnyTLS节点：";
+    if (std.mem.eql(u8, type_id, "11")) return "🔷Mieru节点：";
     return "⚪节点：";
 }
 
@@ -9165,6 +9823,7 @@ fn isKnownOrIgnoredSchemeLower(scheme_lc: []const u8) bool {
     const known = [_][]const u8{
         "ss", "ssr", "vmess", "vless", "trojan", "hysteria2", "hy2",
         "tuic", "naive+https", "naive+quic", "anytls", "socks5", "socks",
+        "mieru", "mierus",
         "http", "https",
     };
     for (known) |k| {
@@ -9221,7 +9880,8 @@ fn writeFancyssShellSummaryFile(
     const r_nv = raw_counts.get("naive") orelse 0;
     const r_at = raw_counts.get("anytls") orelse 0;
     const r_sk = raw_counts.get("socks5") orelse 0;
-    var r_tot = r_ss + r_ssr + r_vm + r_vl + r_tj + r_h2 + r_at + r_sk;
+    const r_mr = raw_counts.get("mieru") orelse 0;
+    var r_tot = r_ss + r_ssr + r_vm + r_vl + r_tj + r_h2 + r_at + r_sk + r_mr;
     if (std.mem.eql(u8, pkg_type, "full")) {
         r_tot += r_tc + r_nv;
     }
@@ -9234,10 +9894,10 @@ fn writeFancyssShellSummaryFile(
     var file = try std.fs.cwd().createFile(path, .{ .truncate = true });
     defer file.close();
     const w = file.deprecatedWriter();
-    try w.print("{d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n", .{
-        raw_uri, r_ss, r_ssr, r_vm, r_vl, r_tj, r_h2, r_tc, r_nv, r_at, r_sk, r_tot,
+    try w.print("{d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n", .{
+        raw_uri, r_ss, r_ssr, r_vm, r_vl, r_tj, r_h2, r_tc, r_nv, r_at, r_sk, r_mr, r_tot,
     });
-    try w.print("{d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n", .{
+    try w.print("{d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n", .{
         result.uri_lines,
         rendered_nodes.len,
         filtered_nodes,
@@ -9252,6 +9912,7 @@ fn writeFancyssShellSummaryFile(
         kept_counts.get("hysteria2") orelse 0,
         kept_counts.get("anytls") orelse 0,
         kept_counts.get("socks5") orelse 0,
+        kept_counts.get("mieru") orelse 0,
     });
 
     // Lines 3+: unsupported URI scheme counts (matching sub_log_unsupported_scheme_summary)
@@ -11157,5 +11818,127 @@ test "3x-ui VLESS/Trojan/VMess/SS edge cases: trailing slash, bare percent, null
         try std.testing.expectEqualStrings("vless", res_bad.invalid_notices.items[0].schemeSlice());
         try std.testing.expect(std.mem.indexOf(u8, res_bad.invalid_notices.items[0].reason, "端口") != null);
         try std.testing.expect(std.mem.indexOf(u8, res_bad.invalid_notices.items[0].reason, "secret") == null);
+    }
+}
+
+test "parse mieru uris, official protobuf link, clash yaml, and render fancyss json" {
+    const a = std.testing.allocator;
+    const opts = Options{
+        .command = .parse_uri_lines,
+        .format = .fancyss,
+        .mode = "7",
+        .pkg_type = "lite",
+    };
+
+    // 1. Official mierus:// multi-binding link (single port + port range + TCP + UDP)
+    {
+        const uri = "mierus://baozi:manlianpenfen@1.2.3.4?handshake-mode=HANDSHAKE_NO_WAIT&mtu=1400&multiplexing=MULTIPLEXING_HIGH&port=6666&port=9998-9999&profile=LA-Node&protocol=TCP&protocol=UDP";
+        var res = try parseSubscription(a, uri, opts);
+        defer res.deinit(a);
+        try std.testing.expectEqual(@as(usize, 2), res.nodes.items.len);
+
+        const n0 = res.nodes.items[0];
+        try std.testing.expectEqualStrings("mieru", n0.scheme);
+        try std.testing.expectEqualStrings("LA-Node:6666/TCP", n0.name);
+        try std.testing.expectEqualStrings("1.2.3.4", n0.server);
+        try std.testing.expectEqual(@as(u16, 6666), n0.port);
+        try std.testing.expect(n0.mieru_port_range == null);
+        try std.testing.expectEqualStrings("TCP", n0.mieru_transport.?);
+        try std.testing.expectEqualStrings("baozi", n0.username.?);
+        try std.testing.expectEqualStrings("manlianpenfen", n0.password.?);
+        try std.testing.expectEqualStrings("MULTIPLEXING_HIGH", n0.mieru_mux.?);
+        try std.testing.expectEqualStrings("HANDSHAKE_NO_WAIT", n0.mieru_handshake.?);
+        try std.testing.expectEqual(@as(u16, 1400), n0.mieru_mtu.?);
+
+        const n1 = res.nodes.items[1];
+        try std.testing.expectEqualStrings("LA-Node:9998-9999/UDP", n1.name);
+        try std.testing.expectEqual(@as(u16, 9998), n1.port);
+        try std.testing.expectEqualStrings("9998-9999", n1.mieru_port_range.?);
+        try std.testing.expectEqualStrings("UDP", n1.mieru_transport.?);
+
+        const json1 = (try buildFancyssNodeJsonAlloc(a, n1, opts)).?;
+        defer a.free(json1);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, json1, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectEqualStrings("11", obj.get("type").?.string);
+        try std.testing.expectEqualStrings("1.2.3.4", obj.get("mieru_server").?.string);
+        try std.testing.expectEqualStrings("9998-9999", obj.get("mieru_port").?.string);
+        try std.testing.expectEqualStrings("UDP", obj.get("mieru_transport").?.string);
+        try std.testing.expectEqualStrings("baozi", obj.get("mieru_user").?.string);
+        try std.testing.expectEqualStrings("manlianpenfen", obj.get("mieru_pass").?.string);
+        try std.testing.expectEqualStrings("MULTIPLEXING_HIGH", obj.get("mieru_mux").?.string);
+        try std.testing.expectEqualStrings("HANDSHAKE_NO_WAIT", obj.get("mieru_handshake").?.string);
+        try std.testing.expectEqualStrings("1400", obj.get("mieru_mtu").?.string);
+    }
+
+    // 2. Simple single-binding mierus:// & mieru:// convenience URL
+    {
+        const uri = "mieru://alice:p%3Ass@[2607:8700::2]:28080?transport=udp&multiplexing=MIDDLE&handshake-mode=NO_WAIT#LA-Mieru";
+        var res = try parseSubscription(a, uri, opts);
+        defer res.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), res.nodes.items.len);
+        const n = res.nodes.items[0];
+        try std.testing.expectEqualStrings("LA-Mieru", n.name);
+        try std.testing.expectEqualStrings("2607:8700::2", n.server);
+        try std.testing.expectEqual(@as(u16, 28080), n.port);
+        try std.testing.expectEqualStrings("UDP", n.mieru_transport.?);
+        try std.testing.expectEqualStrings("alice", n.username.?);
+        try std.testing.expectEqualStrings("p:ss", n.password.?);
+        try std.testing.expectEqualStrings("MULTIPLEXING_MIDDLE", n.mieru_mux.?);
+        try std.testing.expectEqualStrings("HANDSHAKE_NO_WAIT", n.mieru_handshake.?);
+    }
+
+    // 3. Official mieru:// base64 protobuf export link from enfein/mieru docs
+    {
+        const official = "mieru://CpsBCgdkZWZhdWx0ElgKBWJhb3ppEg1tYW5saWFucGVuZmVuGkA0MGFiYWM0MGY1OWRhNTVkYWQ2YTk5ODMxYTUxMTY1MjJmYmM4MGUzODViYjFhYjE0ZGM1MmRiMzY4ZjczOGE0Gi8SCWxvY2FsaG9zdBoFCIo0EAIaDRACGgk5OTk5LTk5OTkaBQjZMhABGgUIoCYQASD4CioCCAQSB2RlZmF1bHQYnUYguAgwBTgA";
+        var res = try parseSubscription(a, official, opts);
+        defer res.deinit(a);
+        try std.testing.expectEqual(@as(usize, 4), res.nodes.items.len);
+        try std.testing.expectEqualStrings("localhost", res.nodes.items[0].server);
+        try std.testing.expectEqual(@as(u16, 6666), res.nodes.items[0].port);
+        try std.testing.expectEqualStrings("TCP", res.nodes.items[0].mieru_transport.?);
+        try std.testing.expectEqualStrings("baozi", res.nodes.items[0].username.?);
+        try std.testing.expectEqualStrings("manlianpenfen", res.nodes.items[0].password.?);
+        try std.testing.expectEqualStrings("MULTIPLEXING_HIGH", res.nodes.items[0].mieru_mux.?);
+        try std.testing.expectEqual(@as(u16, 1400), res.nodes.items[0].mieru_mtu.?);
+        try std.testing.expectEqual(@as(u16, 9999), res.nodes.items[1].port);
+        try std.testing.expect(res.nodes.items[1].mieru_port_range == null);
+        try std.testing.expectEqual(@as(u16, 6489), res.nodes.items[2].port);
+        try std.testing.expectEqualStrings("UDP", res.nodes.items[2].mieru_transport.?);
+    }
+
+    // 4. Clash / Mihomo YAML type: mieru (both single port and port-range)
+    {
+        const yaml =
+            \\proxies:
+            \\  - name: Mieru-TCP
+            \\    type: mieru
+            \\    server: la.example.com
+            \\    port: 20123
+            \\    transport: TCP
+            \\    username: u1
+            \\    password: p1
+            \\    multiplexing: MULTIPLEXING_LOW
+            \\    handshake-mode: HANDSHAKE_STANDARD
+            \\    udp: true
+            \\  - {name: Mieru-Range, type: mieru, server: 23.106.155.137, port-range: 20200-20210, transport: UDP, username: u2, password: p2, multiplexing: MULTIPLEXING_HIGH, handshake-mode: HANDSHAKE_NO_WAIT, mtu: 1380}
+            \\
+        ;
+        var res = try parseSubscription(a, yaml, opts);
+        defer res.deinit(a);
+        try std.testing.expectEqual(@as(usize, 2), res.nodes.items.len);
+        try std.testing.expectEqualStrings("Mieru-TCP", res.nodes.items[0].name);
+        try std.testing.expectEqualStrings("la.example.com", res.nodes.items[0].server);
+        try std.testing.expectEqual(@as(u16, 20123), res.nodes.items[0].port);
+        try std.testing.expectEqualStrings("TCP", res.nodes.items[0].mieru_transport.?);
+
+        try std.testing.expectEqualStrings("Mieru-Range", res.nodes.items[1].name);
+        try std.testing.expectEqual(@as(u16, 20200), res.nodes.items[1].port);
+        try std.testing.expectEqualStrings("20200-20210", res.nodes.items[1].mieru_port_range.?);
+        try std.testing.expectEqualStrings("UDP", res.nodes.items[1].mieru_transport.?);
+        try std.testing.expectEqualStrings("MULTIPLEXING_HIGH", res.nodes.items[1].mieru_mux.?);
+        try std.testing.expectEqualStrings("HANDSHAKE_NO_WAIT", res.nodes.items[1].mieru_handshake.?);
+        try std.testing.expectEqual(@as(u16, 1380), res.nodes.items[1].mieru_mtu.?);
     }
 }

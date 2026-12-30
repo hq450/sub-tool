@@ -4,7 +4,7 @@ const c_regex = @cImport({
     @cInclude("regex.h");
 });
 
-const app_version = "0.1.52";
+const app_version = "0.1.53";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -498,9 +498,21 @@ fn xdriveSkip(line: []const u8, line_number: usize) ?XdriveSkip {
     return .{ .line = line_number, .missing = missing };
 }
 
+const InvalidLineNotice = struct {
+    line: usize,
+    scheme: [24]u8 = undefined,
+    scheme_len: usize = 0,
+    reason: []const u8,
+
+    fn schemeSlice(self: *const InvalidLineNotice) []const u8 {
+        return self.scheme[0..self.scheme_len];
+    }
+};
+
 const ParseResult = struct {
     nodes: std.ArrayList(NormalizedNode),
     xdrive_skips: std.ArrayList(XdriveSkip) = .empty,
+    invalid_notices: std.ArrayList(InvalidLineNotice) = .empty,
     total_lines: usize = 0,
     uri_lines: usize = 0,
     valid_lines: usize = 0,
@@ -521,6 +533,22 @@ const ParseResult = struct {
         self.valid_lines += 1;
     }
 
+    fn recordInvalidNotice(self: *ParseResult, allocator: std.mem.Allocator, line_number: usize, line: []const u8, err: anyerror) void {
+        if (self.invalid_notices.items.len >= 5) return;
+        var notice = InvalidLineNotice{
+            .line = line_number,
+            .reason = diagnoseInvalidUriReason(allocator, line, err),
+        };
+        if (detectScheme(line)) |raw_scheme| {
+            const n = @min(raw_scheme.len, notice.scheme.len);
+            for (raw_scheme[0..n], 0..) |ch, idx| {
+                notice.scheme[idx] = std.ascii.toLower(ch);
+            }
+            notice.scheme_len = n;
+        }
+        self.invalid_notices.append(allocator, notice) catch {};
+    }
+
     fn writeXdriveSkips(self: *const ParseResult, writer: anytype) !void {
         for (self.xdrive_skips.items) |notice| try notice.write(writer);
     }
@@ -529,8 +557,77 @@ const ParseResult = struct {
         for (self.nodes.items) |*node| node.deinit(allocator);
         self.nodes.deinit(allocator);
         self.xdrive_skips.deinit(allocator);
+        self.invalid_notices.deinit(allocator);
     }
 };
+
+fn trimLineNoise(input: []const u8) []const u8 {
+    var s = input;
+    while (true) {
+        const before = s.len;
+        s = std.mem.trim(u8, s, " \t\r\n");
+        const prefixes = [_][]const u8{ "\xef\xbb\xbf", "\xc2\xa0", "\xe2\x80\x8b", "\xe2\x80\x8c", "\xe2\x80\x8d", "\xe2\x81\xa0", "\xe3\x80\x80" };
+        for (prefixes) |p| {
+            while (std.mem.startsWith(u8, s, p)) s = s[p.len..];
+            while (std.mem.endsWith(u8, s, p)) s = s[0 .. s.len - p.len];
+        }
+        if (s.len == before) break;
+    }
+    return s;
+}
+
+fn diagnoseInvalidUriReason(allocator: std.mem.Allocator, line: []const u8, err: anyerror) []const u8 {
+    switch (err) {
+        error.InvalidCharacter, error.Overflow => return "端口号无效（应为 1-65535 的数字，请检查是否夹杂多余字符）",
+        error.InvalidBase64, error.InvalidPadding => return "Base64 内容解码失败（链接可能不完整或被截断）",
+        error.InvalidPercentEncoding => return "URL 百分号编码格式无效",
+        else => {},
+    }
+    const err_name = @errorName(err);
+    if (std.mem.indexOf(u8, err_name, "Syntax") != null or std.mem.indexOf(u8, err_name, "Unexpected") != null) {
+        return "内嵌 JSON 格式无效（链接可能被截断）";
+    }
+    const scheme = detectScheme(line) orelse return "未识别到有效的协议前缀（如 vless://）";
+    const body = line[scheme.len + 3 ..];
+    if (std.ascii.eqlIgnoreCase(scheme, "vless") or std.ascii.eqlIgnoreCase(scheme, "trojan")) {
+        const parts = splitFragment(body);
+        const qm = splitQuery(parts.before);
+        const at = std.mem.lastIndexOfScalar(u8, qm.before, '@') orelse return "缺少 @ 分隔符（无法识别账号与服务器地址）";
+        var hp = trimLineNoise(qm.before[at + 1 ..]);
+        if (std.mem.indexOfScalar(u8, hp, '/')) |slash| hp = hp[0..slash];
+        if (hp.len == 0) return "服务器地址为空";
+        if (splitHostPortText(hp)) |sp| {
+            if (sp.host.len == 0) return "服务器地址为空";
+            if (sp.port_text.len > 0) {
+                _ = parsePort(sp.port_text) catch return "端口号无效（应为 1-65535 的数字）";
+            }
+        } else |_| {
+            return "服务器地址或端口格式无效";
+        }
+        if (std.ascii.eqlIgnoreCase(scheme, "vless") and qm.query.len > 0) {
+            if (std.mem.replaceOwned(u8, allocator, qm.query, "+", " ")) |q| {
+                defer allocator.free(q);
+                if (xrayQueryObject(allocator, q, "extra")) |v| {
+                    if (v) |buf| allocator.free(buf);
+                } else |_| {
+                    return "XHTTP extra 参数不是有效的 JSON 对象";
+                }
+                if (xrayQueryObject(allocator, q, "fm")) |v| {
+                    if (v) |buf| allocator.free(buf);
+                } else |_| {
+                    return "FinalMask fm 参数不是有效的 JSON 对象";
+                }
+            } else |_| {}
+        }
+    } else if (std.ascii.eqlIgnoreCase(scheme, "vmess")) {
+        return "VMess 节点内容无效（请检查 Base64/JSON 是否完整且包含地址和端口）";
+    } else if (std.ascii.eqlIgnoreCase(scheme, "tuic")) {
+        return "TUIC 链接缺少账号/密码或拥塞控制/UDP 中继参数无效";
+    } else if (std.ascii.eqlIgnoreCase(scheme, "hysteria2") or std.ascii.eqlIgnoreCase(scheme, "hy2")) {
+        return "Hysteria2 链接缺少密码或端口跳跃/mport 参数无效";
+    }
+    return "链接格式或必填参数无效";
+}
 
 pub fn main() void {
     run() catch |err| {
@@ -3036,7 +3133,7 @@ fn parseSubscription(allocator: std.mem.Allocator, raw: []const u8, options: Opt
             while (rest.len != 0) {
                 line_number += 1;
                 const end = std.mem.indexOfAny(u8, rest, "\r\n") orelse rest.len;
-                const line = std.mem.trim(u8, trimBom(std.mem.trim(u8, rest[0..end], " \t")), " \t");
+                const line = trimLineNoise(rest[0..end]);
                 rest = rest[end..];
                 if (std.mem.startsWith(u8, rest, "\r")) rest = rest[1..];
                 if (std.mem.startsWith(u8, rest, "\n")) rest = rest[1..];
@@ -3064,6 +3161,7 @@ fn parseSubscription(allocator: std.mem.Allocator, raw: []const u8, options: Opt
                     },
                     else => {
                         result.invalid_lines += 1;
+                        result.recordInvalidNotice(allocator, line_number, line, err);
                         continue;
                     },
                 };
@@ -5181,11 +5279,12 @@ fn looksLikeCertPinFingerprint(value: []const u8) bool {
 
 fn parseLine(allocator: std.mem.Allocator, line: []const u8, options: Options) !NormalizedNode {
     const scheme = detectScheme(line) orelse return error.UnsupportedScheme;
-    if (std.mem.eql(u8, scheme, "ss")) return parseSs(allocator, line, options);
-    if (std.mem.eql(u8, scheme, "ssr")) return parseSsr(allocator, line, options);
-    if (std.mem.eql(u8, scheme, "vmess")) {
+    if (std.ascii.eqlIgnoreCase(scheme, "ss")) return parseSs(allocator, line, options);
+    if (std.ascii.eqlIgnoreCase(scheme, "ssr")) return parseSsr(allocator, line, options);
+    if (std.ascii.eqlIgnoreCase(scheme, "vmess")) {
         const body = try requireBody(line, "vmess");
-        const query_main = splitQuery(body);
+        const parts = splitFragment(body);
+        const query_main = splitQuery(parts.before);
         if (query_main.query.len > 0 and looksLikeBase64(query_main.before)) {
             if (try maybeDecodeBase64Lossy(allocator, query_main.before)) |decoded| {
                 defer allocator.free(decoded);
@@ -5194,18 +5293,21 @@ fn parseLine(allocator: std.mem.Allocator, line: []const u8, options: Options) !
                 }
             }
         }
-        if (std.mem.indexOfScalar(u8, body, '@') != null or std.mem.indexOfScalar(u8, body, '?') != null) {
+        if (std.mem.indexOfScalar(u8, parts.before, '@') != null or std.mem.indexOfScalar(u8, parts.before, '?') != null) {
             return parseVlessLike(allocator, "vmess", line, options);
         }
         return parseVmess(allocator, line, options);
     }
     if (std.ascii.eqlIgnoreCase(scheme, "vless")) return parseVlessLike(allocator, "vless", line, options);
-    if (std.mem.eql(u8, scheme, "trojan")) return parseTrojan(allocator, line, options);
-    if (std.mem.eql(u8, scheme, "naive+https") or std.mem.eql(u8, scheme, "naive+quic")) return parseNaive(allocator, scheme, line, options);
-    if (std.mem.eql(u8, scheme, "tuic")) return parseTuic(allocator, line, options);
-    if (std.mem.eql(u8, scheme, "hy2") or std.mem.eql(u8, scheme, "hysteria2")) return parseHy2(allocator, scheme, line, options);
-    if (std.mem.eql(u8, scheme, "anytls")) return parseAnyTls(allocator, line, options);
-    if (std.ascii.eqlIgnoreCase(scheme, "socks5") or std.ascii.eqlIgnoreCase(scheme, "socks")) return parseSocks5(allocator, scheme, line, options);
+    if (std.ascii.eqlIgnoreCase(scheme, "trojan")) return parseTrojan(allocator, line, options);
+    if (std.ascii.eqlIgnoreCase(scheme, "naive+https")) return parseNaive(allocator, "naive+https", line, options);
+    if (std.ascii.eqlIgnoreCase(scheme, "naive+quic")) return parseNaive(allocator, "naive+quic", line, options);
+    if (std.ascii.eqlIgnoreCase(scheme, "tuic")) return parseTuic(allocator, line, options);
+    if (std.ascii.eqlIgnoreCase(scheme, "hy2")) return parseHy2(allocator, "hy2", line, options);
+    if (std.ascii.eqlIgnoreCase(scheme, "hysteria2")) return parseHy2(allocator, "hysteria2", line, options);
+    if (std.ascii.eqlIgnoreCase(scheme, "anytls")) return parseAnyTls(allocator, line, options);
+    if (std.ascii.eqlIgnoreCase(scheme, "socks5")) return parseSocks5(allocator, "socks5", line, options);
+    if (std.ascii.eqlIgnoreCase(scheme, "socks")) return parseSocks5(allocator, "socks", line, options);
     return error.UnsupportedScheme;
 }
 
@@ -5240,31 +5342,27 @@ fn parseSs(allocator: std.mem.Allocator, line: []const u8, options: Options) !No
     var password: []const u8 = "";
     var hostport: []const u8 = "";
 
+    const outer_at = std.mem.lastIndexOfScalar(u8, body, '@');
     if (main_decoded) |decoded| {
-        const decoded_parts = if (remark.len == 0)
-            splitFragment(decoded)
-        else
-            splitFragment(decoded[0..decoded.len]);
-        if (remark.len == 0 and decoded_parts.fragment.len > 0) {
-            inner_remark = try sanitizeSsRemarkAlloc(allocator, decoded_parts.fragment);
-        }
-        if (std.mem.indexOfScalar(u8, decoded_parts.before, '@')) |_| {
-            const at = std.mem.lastIndexOfScalar(u8, decoded_parts.before, '@').?;
+        if (outer_at) |at| {
+            const mp = std.mem.indexOfScalar(u8, decoded, ':') orelse return error.InvalidUri;
+            method = decoded[0..mp];
+            password = decoded[mp + 1 ..];
+            hostport = body[at + 1 ..];
+        } else {
+            const decoded_parts = splitFragment(decoded);
+            if (remark.len == 0 and decoded_parts.fragment.len > 0) {
+                inner_remark = try sanitizeSsRemarkAlloc(allocator, decoded_parts.fragment);
+            }
+            const at = std.mem.lastIndexOfScalar(u8, decoded_parts.before, '@') orelse return error.InvalidUri;
             const userinfo = decoded_parts.before[0..at];
             hostport = decoded_parts.before[at + 1 ..];
             const mp = std.mem.indexOfScalar(u8, userinfo, ':') orelse return error.InvalidUri;
             method = userinfo[0..mp];
             password = userinfo[mp + 1 ..];
-        } else {
-            const at = std.mem.lastIndexOfScalar(u8, body, '@') orelse return error.InvalidUri;
-            const userinfo_decoded = decoded_parts.before;
-            const mp = std.mem.indexOfScalar(u8, userinfo_decoded, ':') orelse return error.InvalidUri;
-            method = userinfo_decoded[0..mp];
-            password = userinfo_decoded[mp + 1 ..];
-            hostport = body[at + 1 ..];
         }
     } else {
-        const at = std.mem.lastIndexOfScalar(u8, body, '@') orelse return error.InvalidUri;
+        const at = outer_at orelse return error.InvalidUri;
         const userinfo = decoded_candidate;
         const mp = std.mem.indexOfScalar(u8, userinfo, ':') orelse return error.InvalidUri;
         method = userinfo[0..mp];
@@ -5352,7 +5450,8 @@ fn parseSsr(allocator: std.mem.Allocator, line: []const u8, options: Options) !N
 
 fn parseVmess(allocator: std.mem.Allocator, line: []const u8, options: Options) !NormalizedNode {
     const body = try requireBody(line, "vmess");
-    const decoded = try decodeBase64SmartAlloc(allocator, body);
+    const parts = splitFragment(body);
+    const decoded = try decodeBase64SmartAlloc(allocator, parts.before);
     defer allocator.free(decoded);
 
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, decoded, .{});
@@ -5361,17 +5460,27 @@ fn parseVmess(allocator: std.mem.Allocator, line: []const u8, options: Options) 
     if (root != .object) return error.InvalidUri;
 
     const obj = root.object;
-    const name = (try jsonObjectTextAlloc(allocator, obj, "ps")) orelse
-        (try jsonObjectTextAlloc(allocator, obj, "remark")) orelse
-        (try jsonObjectTextAlloc(allocator, obj, "add")) orelse return error.InvalidUri;
-    defer allocator.free(name);
     const server = (try jsonObjectTextAlloc(allocator, obj, "add")) orelse return error.InvalidUri;
     defer allocator.free(server);
+    const frag_name = if (parts.fragment.len > 0) try percentDecodeLenientAlloc(allocator, parts.fragment) else null;
+    defer if (frag_name) |v| allocator.free(v);
+    const ps_name = try jsonObjectTextAlloc(allocator, obj, "ps");
+    defer if (ps_name) |v| allocator.free(v);
+    const remark_name = try jsonObjectTextAlloc(allocator, obj, "remark");
+    defer if (remark_name) |v| allocator.free(v);
+    const name_slice = if (ps_name != null and ps_name.?.len > 0)
+        ps_name.?
+    else if (remark_name != null and remark_name.?.len > 0)
+        remark_name.?
+    else if (frag_name != null and frag_name.?.len > 0)
+        frag_name.?
+    else
+        server;
     const port_text = (try jsonObjectTextAlloc(allocator, obj, "port")) orelse return error.InvalidUri;
     defer allocator.free(port_text);
-    const port = try parsePort(port_text);
+    const port = try parsePort(std.mem.trim(u8, port_text, " \t\r\n"));
 
-    var node = try baseNode(allocator, "vmess", name, server, port, options);
+    var node = try baseNode(allocator, "vmess", name_slice, server, port, options);
     errdefer node.deinit(allocator);
     if (try jsonObjectTextAlloc(allocator, obj, "id")) |v| node.uuid = v;
     if (try jsonObjectTextAlloc(allocator, obj, "aid")) |v| node.protocol_param = v;
@@ -5512,9 +5621,25 @@ fn xrayQueryObject(allocator: std.mem.Allocator, query: []const u8, key: []const
         const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
         if (!std.mem.eql(u8, pair[0..eq], key)) continue;
         if (eq + 1 == pair.len) return null;
-        const value = try urlDecodeAlloc(allocator, pair[eq + 1 ..]);
+        var value = try percentDecodeLenientAlloc(allocator, pair[eq + 1 ..]);
         errdefer allocator.free(value);
-        const trimmed = std.mem.trim(u8, value, " \t\r\n");
+        var trimmed = std.mem.trim(u8, value, " \t\r\n");
+        if (trimmed.len == 0 or
+            std.ascii.eqlIgnoreCase(trimmed, "null") or
+            std.ascii.eqlIgnoreCase(trimmed, "none") or
+            std.mem.eql(u8, trimmed, "\"\"") or
+            std.mem.eql(u8, trimmed, "''"))
+        {
+            allocator.free(value);
+            return null;
+        }
+        // Recover double-percent-encoded JSON objects produced by some panels (e.g. %257B...%257D).
+        if (trimmed[0] != '{' and trimmed.len >= 3 and std.ascii.startsWithIgnoreCase(trimmed, "%7b")) {
+            const decoded2 = try percentDecodeLenientAlloc(allocator, trimmed);
+            allocator.free(value);
+            value = decoded2;
+            trimmed = std.mem.trim(u8, value, " \t\r\n");
+        }
         if (trimmed.len == 0 or trimmed[0] != '{' or !try std.json.validate(allocator, trimmed)) return error.InvalidUri;
         // Legacy DBus exports one field per line. Valid JSON strings cannot contain literal CR/LF.
         for (value) |*ch| {
@@ -5532,7 +5657,10 @@ fn parseVlessLike(allocator: std.mem.Allocator, scheme: []const u8, line: []cons
     const authority = query_main.before;
     const at = std.mem.lastIndexOfScalar(u8, authority, '@') orelse return error.InvalidUri;
     const userinfo = authority[0..at];
-    const hostport = authority[at + 1 ..];
+    var hostport = trimLineNoise(authority[at + 1 ..]);
+    if (std.mem.indexOfScalar(u8, hostport, '/')) |slash| {
+        hostport = trimLineNoise(hostport[0..slash]);
+    }
     const hp = try splitHostPortAlloc(allocator, hostport);
     defer hp.deinit(allocator);
 
@@ -5541,7 +5669,7 @@ fn parseVlessLike(allocator: std.mem.Allocator, scheme: []const u8, line: []cons
 
     var node = try baseNode(allocator, scheme, name, hp.host, hp.port, options);
     errdefer node.deinit(allocator);
-    node.uuid = try allocator.dupe(u8, userinfo);
+    node.uuid = try percentDecodeLenientAlloc(allocator, userinfo);
     if (query_main.query.len > 0) {
         const query = try std.mem.replaceOwned(u8, allocator, query_main.query, "+", " ");
         defer allocator.free(query);
@@ -5581,7 +5709,10 @@ fn parseTrojan(allocator: std.mem.Allocator, line: []const u8, options: Options)
     const authority = query_main.before;
     const at = std.mem.lastIndexOfScalar(u8, authority, '@') orelse return error.InvalidUri;
     const password = authority[0..at];
-    const hostport = authority[at + 1 ..];
+    var hostport = trimLineNoise(authority[at + 1 ..]);
+    if (std.mem.indexOfScalar(u8, hostport, '/')) |slash| {
+        hostport = trimLineNoise(hostport[0..slash]);
+    }
     const hp = try splitHostPortAlloc(allocator, hostport);
     defer hp.deinit(allocator);
     const name = if (parts.fragment.len > 0) try urlDecodeAlloc(allocator, parts.fragment) else try allocator.dupe(u8, hp.host);
@@ -6029,7 +6160,8 @@ fn splitHostPortAlloc(allocator: std.mem.Allocator, hostport: []const u8) !HostP
     return .{ .host = try allocator.dupe(u8, parts.host), .port = port };
 }
 
-fn splitHostPortText(hostport: []const u8) !struct { host: []const u8, port_text: []const u8 } {
+fn splitHostPortText(hostport_raw: []const u8) !struct { host: []const u8, port_text: []const u8 } {
+    const hostport = trimLineNoise(hostport_raw);
     var host: []const u8 = hostport;
     var port_text: []const u8 = "";
     if (hostport.len == 0) return error.InvalidUri;
@@ -6039,16 +6171,17 @@ fn splitHostPortText(hostport: []const u8) !struct { host: []const u8, port_text
         host = hostport[1..end];
         if (end + 1 < hostport.len) {
             if (hostport[end + 1] != ':') return error.InvalidUri;
-            port_text = hostport[end + 2 ..];
+            port_text = trimLineNoise(hostport[end + 2 ..]);
         }
     } else if (std.mem.lastIndexOfScalar(u8, hostport, ':')) |idx| {
         if (std.mem.indexOfScalar(u8, hostport, ':') == idx) {
-            host = hostport[0..idx];
-            port_text = hostport[idx + 1 ..];
+            host = trimLineNoise(hostport[0..idx]);
+            port_text = trimLineNoise(hostport[idx + 1 ..]);
         } else {
             host = hostport;
         }
     }
+    if (host.len == 0) return error.InvalidUri;
 
     return .{ .host = host, .port_text = port_text };
 }
@@ -6474,7 +6607,7 @@ fn looksLikeUriLines(input: []const u8) bool {
     var lines = std.mem.tokenizeAny(u8, input, "\r\n");
     var matched: usize = 0;
     while (lines.next()) |line_raw| {
-        const line = std.mem.trim(u8, line_raw, " \t");
+        const line = trimLineNoise(line_raw);
         if (line.len == 0 or line[0] == '#') continue;
         const scheme = detectScheme(line) orelse continue;
         if (isSupportedScheme(scheme)) matched += 1;
@@ -6483,17 +6616,17 @@ fn looksLikeUriLines(input: []const u8) bool {
 }
 
 fn isSupportedScheme(scheme: []const u8) bool {
-    return std.mem.eql(u8, scheme, "ss") or
-        std.mem.eql(u8, scheme, "ssr") or
-        std.mem.eql(u8, scheme, "vmess") or
+    return std.ascii.eqlIgnoreCase(scheme, "ss") or
+        std.ascii.eqlIgnoreCase(scheme, "ssr") or
+        std.ascii.eqlIgnoreCase(scheme, "vmess") or
         std.ascii.eqlIgnoreCase(scheme, "vless") or
-        std.mem.eql(u8, scheme, "trojan") or
-        std.mem.eql(u8, scheme, "naive+https") or
-        std.mem.eql(u8, scheme, "naive+quic") or
-        std.mem.eql(u8, scheme, "tuic") or
-        std.mem.eql(u8, scheme, "hy2") or
-        std.mem.eql(u8, scheme, "hysteria2") or
-        std.mem.eql(u8, scheme, "anytls") or
+        std.ascii.eqlIgnoreCase(scheme, "trojan") or
+        std.ascii.eqlIgnoreCase(scheme, "naive+https") or
+        std.ascii.eqlIgnoreCase(scheme, "naive+quic") or
+        std.ascii.eqlIgnoreCase(scheme, "tuic") or
+        std.ascii.eqlIgnoreCase(scheme, "hy2") or
+        std.ascii.eqlIgnoreCase(scheme, "hysteria2") or
+        std.ascii.eqlIgnoreCase(scheme, "anytls") or
         std.ascii.eqlIgnoreCase(scheme, "socks5") or
         std.ascii.eqlIgnoreCase(scheme, "socks");
 }
@@ -6653,22 +6786,7 @@ fn stripWhitespaceAlloc(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
 }
 
 fn urlDecodeAlloc(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
-    var out = std.ArrayList(u8){};
-    defer out.deinit(allocator);
-
-    var i: usize = 0;
-    while (i < input.len) {
-        if (input[i] == '%' and i + 2 < input.len) {
-            const hi = try hexNibble(input[i + 1]);
-            const lo = try hexNibble(input[i + 2]);
-            try out.append(allocator, (hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        try out.append(allocator, input[i]);
-        i += 1;
-    }
-    return try out.toOwnedSlice(allocator);
+    return percentDecodeLenientAlloc(allocator, input);
 }
 
 fn percentDecodeLenientAlloc(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
@@ -9179,6 +9297,21 @@ fn writeFancyssShellSummaryFile(
                 try w.print("⚫{s}节点：{d}个（不支持）\n", .{ k, unsup.get(k).? });
             }
         }
+        // When zero valid nodes could be extracted, surface sanitized per-line parse reasons
+        // so offline/manual import logs explain exactly why a supported-scheme URI failed.
+        if (result.nodes.items.len == 0 and result.invalid_notices.items.len > 0) {
+            for (result.invalid_notices.items) |notice| {
+                const sc = notice.schemeSlice();
+                if (sc.len > 0) {
+                    try w.print("⚠️第 {d} 行 {s} 链接解析失败：{s}\n", .{ notice.line, sc, notice.reason });
+                } else {
+                    try w.print("⚠️第 {d} 行链接解析失败：{s}\n", .{ notice.line, notice.reason });
+                }
+            }
+            if (result.invalid_lines > result.invalid_notices.items.len) {
+                try w.print("⚠️其余 {d} 行无效链接已折叠省略。\n", .{result.invalid_lines - result.invalid_notices.items.len});
+            }
+        }
     }
 }
 
@@ -10957,4 +11090,72 @@ test "sanitize node names from percent-encoded control chars and invalid utf8" {
     try std.testing.expect(std.mem.indexOfAny(u8, nm, "\x00\r\n") == null);
     try std.testing.expect(std.unicode.utf8ValidateSlice(nm));
     try std.testing.expectEqualStrings("🇭🇰 HK  01", nm);
+}
+
+test "3x-ui VLESS/Trojan/VMess/SS edge cases: trailing slash, bare percent, null/double-encoded extra, mobile spaces, and failure diagnostics" {
+    const a = std.testing.allocator;
+    const opts = Options{ .command = .parse_uri_lines, .format = .fancyss, .mode = "7", .pkg_type = "full" };
+
+    // 1. VLESS with trailing slash before ?, bare % in remark & spx, and zero-width space wrapper
+    {
+        const uri = "\xe2\x80\x8bvless://11111111-1111-1111-1111-111111111111@1.2.3.4:443/?type=tcp&encryption=none&security=reality&pbk=AbCdEf&fp=chrome&sni=www.yahoo.com&sid=1234&spx=/abc%xyz&flow=xtls-rprx-vision#3xui-50%可用\xc2\xa0";
+        var res = try parseSubscription(a, uri, opts);
+        defer res.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), res.nodes.items.len);
+        try std.testing.expectEqualStrings("1.2.3.4", res.nodes.items[0].server);
+        try std.testing.expectEqual(@as(u16, 443), res.nodes.items[0].port);
+        try std.testing.expectEqualStrings("/abc%xyz", res.nodes.items[0].spider_x.?);
+        try std.testing.expectEqualStrings("3xui-50%可用", res.nodes.items[0].name);
+    }
+
+    // 2. VLESS XHTTP with extra=null, extra="", and double-encoded extra=%257B...%257D
+    {
+        const uri_null = "vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443?type=xhttp&extra=null&fm=null&security=tls#xhttp-null";
+        var res1 = try parseSubscription(a, uri_null, opts);
+        defer res1.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), res1.nodes.items.len);
+        try std.testing.expect(res1.nodes.items[0].xhttp_extra == null);
+        try std.testing.expect(res1.nodes.items[0].finalmask == null);
+
+        const uri_dbl = "vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443?type=xhttp&extra=%257B%2522xPaddingBytes%2522%253A%2522100-1000%2522%257D&security=tls#xhttp-dbl";
+        var res2 = try parseSubscription(a, uri_dbl, opts);
+        defer res2.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), res2.nodes.items.len);
+        try std.testing.expectEqualStrings("{\"xPaddingBytes\":\"100-1000\"}", res2.nodes.items[0].xhttp_extra.?);
+    }
+
+    // 3. Trojan trailing slash, VMess with #fragment, SS SIP002 password with @, uppercase scheme
+    {
+        const uri_tj = "TROJAN://pass123@1.2.3.4:443/?type=tcp&security=tls&sni=example.com#tj-slash";
+        var res_tj = try parseSubscription(a, uri_tj, opts);
+        defer res_tj.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), res_tj.nodes.items.len);
+        try std.testing.expectEqual(@as(u16, 443), res_tj.nodes.items[0].port);
+
+        // base64 of {"v":"2","ps":"","add":"1.2.3.4","port":443,"id":"11111111-1111-1111-1111-111111111111","net":"tcp"}
+        const uri_vm = "vmess://eyJ2IjoiMiIsInBzIjoiIiwiYWRkIjoiMS4yLjMuNCIsInBvcnQiOjQ0MywiaWQiOiIxMTExMTExMS0xMTExLTExMTEtMTExMS0xMTExMTExMTExMTEiLCJuZXQiOiJ0Y3AifQ==#vm-frag";
+        var res_vm = try parseSubscription(a, uri_vm, opts);
+        defer res_vm.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), res_vm.nodes.items.len);
+        try std.testing.expectEqualStrings("vm-frag", res_vm.nodes.items[0].name);
+
+        // base64url of "aes-256-gcm:pass@word"
+        const uri_ss = "ss://YWVzLTI1Ni1nY206cGFzc0B3b3Jk@1.2.3.4:8388?type=tcp#ss-at";
+        var res_ss = try parseSubscription(a, uri_ss, opts);
+        defer res_ss.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), res_ss.nodes.items.len);
+        try std.testing.expectEqualStrings("pass@word", res_ss.nodes.items[0].password.?);
+    }
+
+    // 4. Invalid VLESS records sanitized diagnostic without leaking host/uuid
+    {
+        const bad_uri = "vless://secret-uuid-1234@secret.host.example:99999?type=tcp#bad-port";
+        var res_bad = try parseSubscription(a, bad_uri, opts);
+        defer res_bad.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), res_bad.nodes.items.len);
+        try std.testing.expectEqual(@as(usize, 1), res_bad.invalid_notices.items.len);
+        try std.testing.expectEqualStrings("vless", res_bad.invalid_notices.items[0].schemeSlice());
+        try std.testing.expect(std.mem.indexOf(u8, res_bad.invalid_notices.items[0].reason, "端口") != null);
+        try std.testing.expect(std.mem.indexOf(u8, res_bad.invalid_notices.items[0].reason, "secret") == null);
+    }
 }

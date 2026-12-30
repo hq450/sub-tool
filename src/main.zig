@@ -4,7 +4,7 @@ const c_regex = @cImport({
     @cInclude("regex.h");
 });
 
-const app_version = "0.1.51";
+const app_version = "0.1.52";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -5969,7 +5969,7 @@ fn baseNode(allocator: std.mem.Allocator, scheme: []const u8, name: []const u8, 
         .port = port,
     };
     errdefer node.deinit(allocator);
-    node.name = try allocator.dupe(u8, name);
+    node.name = try sanitizeNodeNameAlloc(allocator, name);
     node.server = try allocator.dupe(u8, server);
     if (options.group) |v| node.group = try allocator.dupe(u8, v);
     if (options.source_tag) |v| node.source_tag = try allocator.dupe(u8, v);
@@ -6690,6 +6690,54 @@ fn percentDecodeLenientAlloc(allocator: std.mem.Allocator, input: []const u8) ![
         i += 1;
     }
     return try out.toOwnedSlice(allocator);
+}
+
+fn sanitizeNodeNameAlloc(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+    if (input.len == 0) return try allocator.dupe(u8, "");
+    if (std.unicode.utf8ValidateSlice(input) and std.mem.indexOfAny(u8, input, "\x00\r\n") == null) {
+        return try allocator.dupe(u8, input);
+    }
+
+    var out = std.ArrayList(u8){};
+    defer out.deinit(allocator);
+
+    var i: usize = 0;
+    while (i < input.len) {
+        if (input[i] == 0) {
+            i += 1;
+            continue;
+        }
+        if (input[i] == '\r' or input[i] == '\n') {
+            try out.append(allocator, ' ');
+            i += 1;
+            continue;
+        }
+        if (i + 5 < input.len) {
+            if (decodeCesu8SurrogatePair(input[i .. i + 6])) |codepoint| {
+                var buf: [4]u8 = undefined;
+                const len = std.unicode.utf8Encode(codepoint, &buf) catch 0;
+                if (len > 0) try out.appendSlice(allocator, buf[0..len]);
+                i += 6;
+                continue;
+            }
+        }
+        const width = std.unicode.utf8ByteSequenceLength(input[i]) catch {
+            i += 1;
+            continue;
+        };
+        if (i + width <= input.len) {
+            const slice = input[i .. i + width];
+            if (std.unicode.utf8ValidateSlice(slice)) {
+                try out.appendSlice(allocator, slice);
+                i += width;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    const trimmed = std.mem.trim(u8, out.items, " \t\r\n");
+    return try allocator.dupe(u8, trimmed);
 }
 
 fn sanitizeSsRemarkAlloc(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
@@ -10896,4 +10944,17 @@ test "detect and parse clash yaml when proxies appears after 4096 bytes (#33982)
         ;
         try std.testing.expect(!looksLikeClashYaml(non_clash));
     }
+}
+
+test "sanitize node names from percent-encoded control chars and invalid utf8" {
+    const a = std.testing.allocator;
+    const opts = Options{ .command = .parse_uri_lines, .format = .fancyss, .mode = "7", .pkg_type = "full" };
+    const uri = "vless://123e4567-e89b-12d3-a456-426614174000@example.org:443?security=tls#%F0%9F%87%AD%F0%9F%87%B0%20HK%0D%0A01%00%0A";
+    var res = try parseSubscription(a, uri, opts);
+    defer res.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), res.nodes.items.len);
+    const nm = res.nodes.items[0].name;
+    try std.testing.expect(std.mem.indexOfAny(u8, nm, "\x00\r\n") == null);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(nm));
+    try std.testing.expectEqualStrings("🇭🇰 HK  01", nm);
 }

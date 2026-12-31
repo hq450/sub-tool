@@ -4,7 +4,7 @@ const c_regex = @cImport({
     @cInclude("regex.h");
 });
 
-const app_version = "0.1.54";
+const app_version = "0.1.55";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -55,6 +55,7 @@ const InputKind = enum {
     html_redirect,
     html_page,
     clash_yaml,
+    wireguard_conf,
     json_error,
     json,
     text_error,
@@ -71,6 +72,7 @@ const InputKind = enum {
             .html_redirect => "html-redirect",
             .html_page => "html-page",
             .clash_yaml => "clash-yaml",
+            .wireguard_conf => "wireguard-conf",
             .json_error => "json-error",
             .json => "json",
             .text_error => "text-error",
@@ -185,6 +187,15 @@ const NormalizedNode = struct {
     mieru_handshake: ?[]const u8 = null,
     mieru_mtu: ?u16 = null,
     mieru_tp: ?[]const u8 = null,
+    wg_secret_key: ?[]const u8 = null,
+    wg_public_key: ?[]const u8 = null,
+    wg_preshared_key: ?[]const u8 = null,
+    wg_address: ?[]const u8 = null,
+    wg_reserved: ?[]const u8 = null,
+    wg_mtu: ?u16 = null,
+    wg_keepalive: ?u32 = null,
+    wg_allowed_ips: ?[]const u8 = null,
+    wg_remote_dns: ?[]const u8 = null,
 
     group: ?[]const u8 = null,
     source_tag: ?[]const u8 = null,
@@ -229,6 +240,13 @@ const NormalizedNode = struct {
         if (self.mieru_mux) |v| allocator.free(v);
         if (self.mieru_handshake) |v| allocator.free(v);
         if (self.mieru_tp) |v| allocator.free(v);
+        if (self.wg_secret_key) |v| allocator.free(v);
+        if (self.wg_public_key) |v| allocator.free(v);
+        if (self.wg_preshared_key) |v| allocator.free(v);
+        if (self.wg_address) |v| allocator.free(v);
+        if (self.wg_reserved) |v| allocator.free(v);
+        if (self.wg_allowed_ips) |v| allocator.free(v);
+        if (self.wg_remote_dns) |v| allocator.free(v);
         if (self.group) |v| allocator.free(v);
         if (self.source_tag) |v| allocator.free(v);
         if (self.protocol) |v| allocator.free(v);
@@ -398,6 +416,21 @@ const ClashProxy = struct {
     skip_cert_verify: ?bool = null,
     tfo: ?bool = null,
     ss_opts_enabled: ?bool = null,
+    wg_private_key: ?[]u8 = null,
+    wg_public_key: ?[]u8 = null,
+    wg_preshared_key: ?[]u8 = null,
+    wg_ipv6: ?[]u8 = null,
+    wg_reserved: ?[]u8 = null,
+    wg_dns: ?[]u8 = null,
+    wg_allowed_ips: ?[]u8 = null,
+    wg_keepalive: ?[]u8 = null,
+    wg_peer_count: usize = 0,
+    wg_peer_server: ?[]u8 = null,
+    wg_peer_port: ?[]u8 = null,
+    wg_peer_public_key: ?[]u8 = null,
+    wg_peer_preshared_key: ?[]u8 = null,
+    wg_peer_reserved: ?[]u8 = null,
+    wg_peer_allowed_ips: ?[]u8 = null,
 
     fn deinit(self: *ClashProxy, allocator: std.mem.Allocator) void {
         if (self.name) |v| allocator.free(v);
@@ -454,6 +487,20 @@ const ClashProxy = struct {
         if (self.alpn) |v| allocator.free(v);
         if (self.congestion_control) |v| allocator.free(v);
         if (self.udp_relay_mode) |v| allocator.free(v);
+        if (self.wg_private_key) |v| allocator.free(v);
+        if (self.wg_public_key) |v| allocator.free(v);
+        if (self.wg_preshared_key) |v| allocator.free(v);
+        if (self.wg_ipv6) |v| allocator.free(v);
+        if (self.wg_reserved) |v| allocator.free(v);
+        if (self.wg_dns) |v| allocator.free(v);
+        if (self.wg_allowed_ips) |v| allocator.free(v);
+        if (self.wg_keepalive) |v| allocator.free(v);
+        if (self.wg_peer_server) |v| allocator.free(v);
+        if (self.wg_peer_port) |v| allocator.free(v);
+        if (self.wg_peer_public_key) |v| allocator.free(v);
+        if (self.wg_peer_preshared_key) |v| allocator.free(v);
+        if (self.wg_peer_reserved) |v| allocator.free(v);
+        if (self.wg_peer_allowed_ips) |v| allocator.free(v);
     }
 };
 
@@ -650,6 +697,8 @@ fn diagnoseInvalidUriReason(allocator: std.mem.Allocator, line: []const u8, err:
         return "Hysteria2 链接缺少密码或端口跳跃/mport 参数无效";
     } else if (std.ascii.eqlIgnoreCase(scheme, "mieru") or std.ascii.eqlIgnoreCase(scheme, "mierus")) {
         return "Mieru 链接缺少用户名/密码/端口或传输协议参数无效";
+    } else if (std.ascii.eqlIgnoreCase(scheme, "wireguard") or std.ascii.eqlIgnoreCase(scheme, "wg")) {
+        return "WireGuard 链接缺少私钥/公钥/服务器地址或 reserved/MTU 参数无效";
     }
     return "链接格式或必填参数无效";
 }
@@ -1161,6 +1210,7 @@ fn schemeSummaryKey(node: NormalizedNode) []const u8 {
     if (std.mem.eql(u8, node.scheme, "anytls")) return "anytls";
     if (std.mem.eql(u8, node.scheme, "socks") or std.mem.eql(u8, node.scheme, "socks5")) return "socks5";
     if (std.mem.eql(u8, node.scheme, "mieru") or std.mem.eql(u8, node.scheme, "mierus")) return "mieru";
+    if (std.mem.eql(u8, node.scheme, "wireguard") or std.mem.eql(u8, node.scheme, "wg")) return "wireguard";
     return node.scheme;
 }
 
@@ -1172,6 +1222,7 @@ fn renderSummaryKey(node: CompareNode) []const u8 {
         if (std.mem.eql(u8, node.xray_prot, "vmess")) return "vmess";
         if (std.mem.eql(u8, node.xray_prot, "vless")) return "vless";
         if (std.mem.eql(u8, node.xray_prot, "socks")) return "socks5";
+        if (std.mem.eql(u8, node.xray_prot, "wireguard")) return "wireguard";
     }
     if (std.mem.eql(u8, node.type_id, "5")) return "trojan";
     if (std.mem.eql(u8, node.type_id, "6")) return "naive";
@@ -2710,6 +2761,21 @@ fn buildFancyssNodeJsonAlloc(allocator: std.mem.Allocator, node: NormalizedNode,
         try jsonFieldString(writer, &first, "xray_prot", "socks");
         try jsonFieldString(writer, &first, "xray_use_json", "1");
         try jsonFieldString(writer, &first, "xray_json", socks_json_b64);
+    } else if (std.mem.eql(u8, node.scheme, "wireguard") or std.mem.eql(u8, node.scheme, "wg")) {
+        const group_hash = try makeGroupHashAlloc(allocator, node, options);
+        defer if (group_hash) |v| allocator.free(v);
+        const wg_json_b64 = try buildWireGuardJsonBase64Alloc(allocator, node);
+        defer allocator.free(wg_json_b64);
+
+        try jsonFieldMaybeString(writer, &first, "group", group_hash);
+        try jsonFieldString(writer, &first, "mode", node_mode);
+        try jsonFieldString(writer, &first, "name", node.name);
+        try jsonFieldPort(writer, &first, "port", node.port);
+        try jsonFieldString(writer, &first, "server", node.server);
+        try jsonFieldString(writer, &first, "type", "4");
+        try jsonFieldString(writer, &first, "xray_json", wg_json_b64);
+        try jsonFieldString(writer, &first, "xray_prot", "wireguard");
+        try jsonFieldString(writer, &first, "xray_use_json", "1");
     } else if (std.mem.eql(u8, node.scheme, "mieru") or std.mem.eql(u8, node.scheme, "mierus")) {
         const group_hash = try makeGroupHashAlloc(allocator, node, options);
         defer if (group_hash) |v| allocator.free(v);
@@ -3008,6 +3074,91 @@ fn buildSocks5JsonBase64Alloc(allocator: std.mem.Allocator, node: NormalizedNode
     return try base64EncodeAlloc(allocator, out.items);
 }
 
+fn writeJsonStringArrayFromCsv(writer: anytype, csv: []const u8) !usize {
+    try writer.writeByte('[');
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, csv, ',');
+    while (it.next()) |raw| {
+        const item = std.mem.trim(u8, raw, " \t\r\n");
+        if (item.len == 0) continue;
+        if (count > 0) try writer.writeByte(',');
+        try writeJsonString(writer, item);
+        count += 1;
+    }
+    try writer.writeByte(']');
+    return count;
+}
+
+fn buildWireGuardJsonBase64Alloc(allocator: std.mem.Allocator, node: NormalizedNode) ![]u8 {
+    const secret_key = node.wg_secret_key orelse return error.InvalidUri;
+    const public_key = node.wg_public_key orelse return error.InvalidUri;
+    if (secret_key.len == 0 or public_key.len == 0) return error.InvalidUri;
+
+    var out = std.ArrayList(u8){};
+    defer out.deinit(allocator);
+    const writer = out.writer(allocator);
+
+    try writer.writeAll("{\"outbounds\":[{\"protocol\":\"wireguard\",\"settings\":{\"secretKey\":");
+    try writeJsonString(writer, secret_key);
+
+    try writer.writeAll(",\"address\":");
+    const addr_csv = if (node.wg_address) |v| (if (v.len > 0) v else "10.0.0.2/32") else "10.0.0.2/32";
+    _ = try writeJsonStringArrayFromCsv(writer, addr_csv);
+
+    try writer.writeAll(",\"peers\":[{\"publicKey\":");
+    try writeJsonString(writer, public_key);
+    if (node.wg_preshared_key) |psk| {
+        if (psk.len > 0) {
+            try writer.writeAll(",\"preSharedKey\":");
+            try writeJsonString(writer, psk);
+        }
+    }
+    const ep_text = try formatHostPortAlloc(allocator, node.server, node.port);
+    defer allocator.free(ep_text);
+    try writer.writeAll(",\"endpoint\":");
+    try writeJsonString(writer, ep_text);
+    if (node.wg_allowed_ips) |aips| {
+        if (aips.len > 0) {
+            try writer.writeAll(",\"allowedIPs\":");
+            _ = try writeJsonStringArrayFromCsv(writer, aips);
+        }
+    }
+    if (node.wg_keepalive) |ka| {
+        if (ka > 0) {
+            try writer.print(",\"keepAlive\":{d}", .{ka});
+        }
+    }
+    try writer.writeAll("}]");
+
+    if (node.wg_mtu) |mtu| {
+        try writer.print(",\"mtu\":{d}", .{mtu});
+    }
+    if (node.wg_reserved) |res_csv| {
+        if (res_csv.len > 0) {
+            try writer.writeAll(",\"reserved\":[");
+            try writer.writeAll(res_csv);
+            try writer.writeByte(']');
+        }
+    }
+    if (node.wg_remote_dns) |dns_csv| {
+        if (dns_csv.len > 0) {
+            try writer.writeAll(",\"remoteDNS\":");
+            _ = try writeJsonStringArrayFromCsv(writer, dns_csv);
+        }
+    }
+    try writer.writeAll(",\"noKernelTun\":true}");
+    if (node.finalmask) |fm| {
+        if (fm.len > 0) {
+            try writer.writeAll(",\"streamSettings\":{\"finalmask\":");
+            try writer.writeAll(fm);
+            try writer.writeByte('}');
+        }
+    }
+    try writer.writeAll("}]}");
+
+    return try base64EncodeAlloc(allocator, out.items);
+}
+
 fn buildTuicJsonBase64Alloc(allocator: std.mem.Allocator, node: NormalizedNode, options: Options) ![]u8 {
     var out = std.ArrayList(u8){};
     defer out.deinit(allocator);
@@ -3116,6 +3267,9 @@ fn detectContentInfo(allocator: std.mem.Allocator, raw: []const u8) !ContentInfo
     if (looksLikeClashYaml(normalized)) {
         return .{ .kind = .clash_yaml, .content = try allocator.dupe(u8, normalized) };
     }
+    if (looksLikeWireGuardConf(normalized)) {
+        return .{ .kind = .wireguard_conf, .content = try allocator.dupe(u8, normalized) };
+    }
     if (looksLikeSsepEnvelope(allocator, normalized)) {
         return .{ .kind = .ssep_envelope, .content = try allocator.dupe(u8, normalized) };
     }
@@ -3144,6 +3298,9 @@ fn detectContentInfo(allocator: std.mem.Allocator, raw: []const u8) !ContentInfo
         if (looksLikeClashYaml(decoded_trimmed)) {
             allocator.free(decoded);
             return .{ .kind = .clash_yaml, .content = try allocator.dupe(u8, normalized) };
+        }
+        if (looksLikeWireGuardConf(decoded_trimmed)) {
+            return .{ .kind = .wireguard_conf, .content = decoded };
         }
         if (looksLikeJson(decoded_trimmed)) {
             const kind: InputKind = if (looksLikeJsonError(allocator, decoded_trimmed)) .json_error else .json;
@@ -3174,12 +3331,13 @@ fn parseSubscription(allocator: std.mem.Allocator, raw: []const u8, options: Opt
     result.kind = info.kind;
 
     switch (info.kind) {
-        .uri_lines, .base64_uri_lines, .clash_yaml => {},
+        .uri_lines, .base64_uri_lines, .clash_yaml, .wireguard_conf => {},
         else => return error.UnsupportedInputKind,
     }
 
     switch (info.kind) {
         .clash_yaml => try parseClashYamlIntoResult(allocator, info.content, options, &result),
+        .wireguard_conf => try parseWireGuardConfIntoResult(allocator, info.content, options, &result),
         else => {
             // Keep physical line numbers, including empty lines and CRLF, in diagnostics.
             var rest = if (info.kind == .uri_lines) raw else info.content;
@@ -3274,6 +3432,12 @@ const ClashSection = enum {
     reality_opts,
     alpn_list,
     ss_opts,
+    wg_reserved_list,
+    wg_dns_list,
+    wg_allowed_ips_list,
+    wg_peers_list,
+    wg_peer_reserved_list,
+    wg_peer_allowed_ips_list,
     ignored,
 };
 
@@ -3754,6 +3918,14 @@ fn parseClashProxyBlock(allocator: std.mem.Allocator, lines: []const []const u8,
                         .alpn_list
                     else if (stringEqualsIgnoreCase(kv.key, "ss-opts"))
                         .ss_opts
+                    else if (stringEqualsIgnoreCase(kv.key, "reserved"))
+                        .wg_reserved_list
+                    else if (stringEqualsIgnoreCase(kv.key, "dns") or stringEqualsIgnoreCase(kv.key, "remote-dns") or stringEqualsIgnoreCase(kv.key, "remoteDNS"))
+                        .wg_dns_list
+                    else if (stringEqualsIgnoreCase(kv.key, "allowed-ips") or stringEqualsIgnoreCase(kv.key, "allowedIPs"))
+                        .wg_allowed_ips_list
+                    else if (stringEqualsIgnoreCase(kv.key, "peers"))
+                        .wg_peers_list
                     else
                         null;
                     if (next_sec) |ns| {
@@ -4034,6 +4206,72 @@ fn parseClashProxyBlock(allocator: std.mem.Allocator, lines: []const []const u8,
                 if (std.mem.startsWith(u8, trimmed, "- ")) {
                     const value = std.mem.trim(u8, trimmed[2..], " \t");
                     try appendClashProxyAlpn(allocator, proxy, value);
+                }
+                idx += 1;
+            },
+            .wg_reserved_list => {
+                if (std.mem.startsWith(u8, trimmed, "- ")) {
+                    try appendCsvTokenToSlot(allocator, &proxy.wg_reserved, std.mem.trim(u8, trimmed[2..], " \t"));
+                }
+                idx += 1;
+            },
+            .wg_dns_list => {
+                if (std.mem.startsWith(u8, trimmed, "- ")) {
+                    try appendCsvTokenToSlot(allocator, &proxy.wg_dns, std.mem.trim(u8, trimmed[2..], " \t"));
+                }
+                idx += 1;
+            },
+            .wg_allowed_ips_list => {
+                if (std.mem.startsWith(u8, trimmed, "- ")) {
+                    try appendCsvTokenToSlot(allocator, &proxy.wg_allowed_ips, std.mem.trim(u8, trimmed[2..], " \t"));
+                }
+                idx += 1;
+            },
+            .wg_peers_list => {
+                const is_peer_item = std.mem.eql(u8, trimmed, "-") or std.mem.startsWith(u8, trimmed, "- ");
+                if (is_peer_item) {
+                    proxy.wg_peer_count += 1;
+                    if (proxy.wg_peer_count == 1) {
+                        const rest_peer = if (trimmed.len <= 1) "" else std.mem.trim(u8, trimmed[2..], " \t");
+                        if (rest_peer.len >= 2 and rest_peer[0] == '{' and rest_peer[rest_peer.len - 1] == '}') {
+                            try parseClashFlowMapIntoProxy(allocator, proxy, .wg_peers_list, rest_peer[1 .. rest_peer.len - 1]);
+                        } else if (rest_peer.len > 0) {
+                            try parseClashYamlKeyValueLine(allocator, proxy, .wg_peers_list, rest_peer);
+                        }
+                    }
+                    idx += 1;
+                    continue;
+                }
+                if (proxy.wg_peer_count == 1) {
+                    if (splitYamlKeyValue(trimmed)) |kv| {
+                        if (kv.value.len == 0) {
+                            const next_peer_sec: ClashSection = if (stringEqualsIgnoreCase(kv.key, "reserved"))
+                                .wg_peer_reserved_list
+                            else if (stringEqualsIgnoreCase(kv.key, "allowed-ips") or stringEqualsIgnoreCase(kv.key, "allowedIPs"))
+                                .wg_peer_allowed_ips_list
+                            else
+                                .ignored;
+                            if (stack_len < stack.len) {
+                                stack[stack_len] = .{ .section = next_peer_sec, .indent = indent };
+                                stack_len += 1;
+                            }
+                            idx += 1;
+                            continue;
+                        }
+                        try assignClashProxyScalar(allocator, proxy, .wg_peers_list, kv.key, kv.value);
+                    }
+                }
+                idx += 1;
+            },
+            .wg_peer_reserved_list => {
+                if (proxy.wg_peer_count == 1 and std.mem.startsWith(u8, trimmed, "- ")) {
+                    try appendCsvTokenToSlot(allocator, &proxy.wg_peer_reserved, std.mem.trim(u8, trimmed[2..], " \t"));
+                }
+                idx += 1;
+            },
+            .wg_peer_allowed_ips_list => {
+                if (proxy.wg_peer_count == 1 and std.mem.startsWith(u8, trimmed, "- ")) {
+                    try appendCsvTokenToSlot(allocator, &proxy.wg_peer_allowed_ips, std.mem.trim(u8, trimmed[2..], " \t"));
                 }
                 idx += 1;
             },
@@ -4677,6 +4915,41 @@ fn assignClashProxyScalar(allocator: std.mem.Allocator, proxy: *ClashProxy, sect
                 allocator.free(value);
                 return;
             }
+            if (stringEqualsIgnoreCase(key, "private-key") or stringEqualsIgnoreCase(key, "secret-key") or stringEqualsIgnoreCase(key, "secretKey")) {
+                setOwnedOptionalString(allocator, &proxy.wg_private_key, value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "public-key") or stringEqualsIgnoreCase(key, "publicKey") or stringEqualsIgnoreCase(key, "peer-public-key")) {
+                setOwnedOptionalString(allocator, &proxy.wg_public_key, value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "pre-shared-key") or stringEqualsIgnoreCase(key, "preshared-key") or stringEqualsIgnoreCase(key, "preSharedKey") or stringEqualsIgnoreCase(key, "psk")) {
+                setOwnedOptionalString(allocator, &proxy.wg_preshared_key, value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "ipv6")) {
+                setOwnedOptionalString(allocator, &proxy.wg_ipv6, value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "reserved")) {
+                allocator.free(value);
+                try appendYamlListOrScalarToSlot(allocator, &proxy.wg_reserved, raw_value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "dns") or stringEqualsIgnoreCase(key, "remote-dns") or stringEqualsIgnoreCase(key, "remoteDNS")) {
+                allocator.free(value);
+                try appendYamlListOrScalarToSlot(allocator, &proxy.wg_dns, raw_value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "allowed-ips") or stringEqualsIgnoreCase(key, "allowedIPs")) {
+                allocator.free(value);
+                try appendYamlListOrScalarToSlot(allocator, &proxy.wg_allowed_ips, raw_value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "keepalive") or stringEqualsIgnoreCase(key, "keep-alive") or stringEqualsIgnoreCase(key, "persistent-keepalive")) {
+                setOwnedOptionalString(allocator, &proxy.wg_keepalive, value);
+                return;
+            }
         },
         .plugin_opts => {
             if (stringEqualsIgnoreCase(key, "mode")) {
@@ -4890,7 +5163,35 @@ fn assignClashProxyScalar(allocator: std.mem.Allocator, proxy: *ClashProxy, sect
                 return;
             }
         },
-        .h2_host_list, .http_path_list, .http_host_list, .ignored => {},
+        .wg_peers_list => {
+            if (stringEqualsIgnoreCase(key, "server")) {
+                setOwnedOptionalString(allocator, &proxy.wg_peer_server, value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "port")) {
+                setOwnedOptionalString(allocator, &proxy.wg_peer_port, value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "public-key") or stringEqualsIgnoreCase(key, "publicKey")) {
+                setOwnedOptionalString(allocator, &proxy.wg_peer_public_key, value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "pre-shared-key") or stringEqualsIgnoreCase(key, "preshared-key") or stringEqualsIgnoreCase(key, "preSharedKey") or stringEqualsIgnoreCase(key, "psk")) {
+                setOwnedOptionalString(allocator, &proxy.wg_peer_preshared_key, value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "reserved")) {
+                allocator.free(value);
+                try appendYamlListOrScalarToSlot(allocator, &proxy.wg_peer_reserved, raw_value);
+                return;
+            }
+            if (stringEqualsIgnoreCase(key, "allowed-ips") or stringEqualsIgnoreCase(key, "allowedIPs")) {
+                allocator.free(value);
+                try appendYamlListOrScalarToSlot(allocator, &proxy.wg_peer_allowed_ips, raw_value);
+                return;
+            }
+        },
+        .h2_host_list, .http_path_list, .http_host_list, .wg_reserved_list, .wg_dns_list, .wg_allowed_ips_list, .wg_peer_reserved_list, .wg_peer_allowed_ips_list, .ignored => {},
     }
 
     allocator.free(value);
@@ -5134,6 +5435,43 @@ fn applyClashTransportFields(allocator: std.mem.Allocator, proxy: ClashProxy, op
 
 fn clashProxyToNormalizedNode(allocator: std.mem.Allocator, proxy: ClashProxy, options: Options) !NormalizedNode {
     const proxy_type = proxy.proxy_type orelse return error.InvalidUri;
+
+    if (stringEqualsIgnoreCase(proxy_type, "wireguard")) {
+        const wg_server = proxy.server orelse proxy.wg_peer_server orelse return error.InvalidUri;
+        if (wg_server.len == 0) return error.InvalidUri;
+        const wg_port_text = proxy.port_text orelse proxy.wg_peer_port orelse return error.InvalidUri;
+        const wg_port = try parsePort(wg_port_text);
+        const secret_key = proxy.wg_private_key orelse return error.InvalidUri;
+        const public_key = proxy.wg_public_key orelse proxy.wg_peer_public_key orelse return error.InvalidUri;
+        if (secret_key.len == 0 or public_key.len == 0) return error.InvalidUri;
+        const wg_name = proxy.name orelse wg_server;
+
+        var node = try baseNode(allocator, "wireguard", wg_name, wg_server, wg_port, options);
+        errdefer node.deinit(allocator);
+        node.wg_secret_key = try allocator.dupe(u8, secret_key);
+        node.wg_public_key = try allocator.dupe(u8, public_key);
+        if (proxy.wg_preshared_key orelse proxy.wg_peer_preshared_key) |psk| {
+            if (psk.len > 0) node.wg_preshared_key = try allocator.dupe(u8, psk);
+        }
+        node.wg_address = try combineWireGuardAddressesAlloc(allocator, proxy.ip, proxy.wg_ipv6);
+        if (proxy.wg_reserved orelse proxy.wg_peer_reserved) |raw_res| {
+            if (raw_res.len > 0) node.wg_reserved = try parseWireGuardReservedCanonicalAlloc(allocator, raw_res);
+        }
+        if (proxy.mtu) |raw_mtu| {
+            if (raw_mtu.len > 0) node.wg_mtu = try parseWireGuardMtu(raw_mtu);
+        }
+        if (proxy.wg_keepalive) |raw_ka| {
+            if (raw_ka.len > 0) node.wg_keepalive = try parseWireGuardKeepAlive(raw_ka);
+        }
+        if (proxy.wg_allowed_ips orelse proxy.wg_peer_allowed_ips) |aips| {
+            if (aips.len > 0) node.wg_allowed_ips = try allocator.dupe(u8, aips);
+        }
+        if (proxy.wg_dns) |dns| {
+            if (dns.len > 0) node.wg_remote_dns = try allocator.dupe(u8, dns);
+        }
+        return node;
+    }
+
     const server = proxy.server orelse return error.InvalidUri;
     if (server.len == 0) return error.InvalidUri;
     const name = proxy.name orelse server;
@@ -5447,6 +5785,8 @@ fn parseLine(allocator: std.mem.Allocator, line: []const u8, options: Options) !
     if (std.ascii.eqlIgnoreCase(scheme, "socks")) return parseSocks5(allocator, "socks", line, options);
     if (std.ascii.eqlIgnoreCase(scheme, "mierus")) return parseMieruSingle(allocator, "mierus", line, options);
     if (std.ascii.eqlIgnoreCase(scheme, "mieru")) return parseMieruSingle(allocator, "mieru", line, options);
+    if (std.ascii.eqlIgnoreCase(scheme, "wireguard")) return parseWireGuard(allocator, "wireguard", line, options);
+    if (std.ascii.eqlIgnoreCase(scheme, "wg")) return parseWireGuard(allocator, "wg", line, options);
     return error.UnsupportedScheme;
 }
 
@@ -5974,6 +6314,399 @@ fn parseSocks5(allocator: std.mem.Allocator, scheme: []const u8, line: []const u
     }
     if (options.include_raw) node.raw_uri = try allocator.dupe(u8, line);
     return node;
+}
+
+fn appendCsvTokenToSlot(allocator: std.mem.Allocator, slot: *?[]u8, raw_token: []const u8) !void {
+    const unquoted = try yamlUnquoteAlloc(allocator, raw_token);
+    defer allocator.free(unquoted);
+    const clean = std.mem.trim(u8, unquoted, " \t\r\n");
+    if (clean.len == 0) return;
+    if (slot.*) |existing| {
+        const merged = try std.fmt.allocPrint(allocator, "{s},{s}", .{ existing, clean });
+        allocator.free(existing);
+        slot.* = merged;
+    } else {
+        slot.* = try allocator.dupe(u8, clean);
+    }
+}
+
+fn appendYamlListOrScalarToSlot(allocator: std.mem.Allocator, slot: *?[]u8, raw_value: []const u8) !void {
+    const trimmed = std.mem.trim(u8, raw_value, " \t\r\n");
+    if (trimmed.len == 0) return;
+    const inner = if (trimmed.len >= 2 and trimmed[0] == '[' and trimmed[trimmed.len - 1] == ']')
+        trimmed[1 .. trimmed.len - 1]
+    else
+        trimmed;
+    var it = std.mem.splitScalar(u8, inner, ',');
+    while (it.next()) |part| {
+        try appendCsvTokenToSlot(allocator, slot, part);
+    }
+}
+
+fn combineWireGuardAddressesAlloc(allocator: std.mem.Allocator, addr_a: ?[]const u8, addr_b: ?[]const u8) !?[]u8 {
+    var out = std.ArrayList(u8){};
+    defer out.deinit(allocator);
+    const sources = [_]?[]const u8{ addr_a, addr_b };
+    for (sources) |src_opt| {
+        const src = src_opt orelse continue;
+        var it = std.mem.splitScalar(u8, src, ',');
+        while (it.next()) |part| {
+            const clean = std.mem.trim(u8, part, " \t\r\n");
+            if (clean.len == 0) continue;
+            if (out.items.len > 0) try out.append(allocator, ',');
+            try out.appendSlice(allocator, clean);
+        }
+    }
+    if (out.items.len == 0) return null;
+    return try out.toOwnedSlice(allocator);
+}
+
+fn parseWireGuardMtu(raw: []const u8) !u16 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return error.InvalidUri;
+    const mtu = std.fmt.parseInt(u16, trimmed, 10) catch return error.InvalidUri;
+    if (mtu < 576) return error.InvalidUri;
+    return mtu;
+}
+
+fn parseWireGuardKeepAlive(raw: []const u8) !u32 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return error.InvalidUri;
+    const ka = std.fmt.parseInt(u32, trimmed, 10) catch return error.InvalidUri;
+    if (ka > 65535) return error.InvalidUri;
+    return ka;
+}
+
+fn parseWireGuardReservedCanonicalAlloc(allocator: std.mem.Allocator, raw: []const u8) !?[]u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+
+    const inner = if (trimmed.len >= 2 and trimmed[0] == '[' and trimmed[trimmed.len - 1] == ']')
+        trimmed[1 .. trimmed.len - 1]
+    else
+        trimmed;
+
+    if (std.mem.indexOfScalar(u8, inner, ',') != null) {
+        var bytes: [3]u8 = undefined;
+        var count: usize = 0;
+        var it = std.mem.splitScalar(u8, inner, ',');
+        while (it.next()) |part| {
+            const p = std.mem.trim(u8, part, " \t\r\n");
+            if (p.len == 0) continue;
+            if (count >= 3) return error.InvalidUri;
+            bytes[count] = std.fmt.parseInt(u8, p, 10) catch return error.InvalidUri;
+            count += 1;
+        }
+        if (count != 3) return error.InvalidUri;
+        return try std.fmt.allocPrint(allocator, "{d},{d},{d}", .{ bytes[0], bytes[1], bytes[2] });
+    }
+
+    // Try Base64 3-byte WARP client_id (e.g. "AAAA" or "CAoM")
+    const decoded = decodeBase64SmartAlloc(allocator, trimmed) catch return error.InvalidUri;
+    defer allocator.free(decoded);
+    if (decoded.len != 3) return error.InvalidUri;
+    return try std.fmt.allocPrint(allocator, "{d},{d},{d}", .{ decoded[0], decoded[1], decoded[2] });
+}
+
+fn queryFirstOfAlloc(allocator: std.mem.Allocator, query: []const u8, keys: []const []const u8) !?[]u8 {
+    for (keys) |k| {
+        if (try queryValueAlloc(allocator, query, k)) |v| {
+            if (v.len > 0) return v;
+            allocator.free(v);
+        }
+    }
+    return null;
+}
+
+fn parseWireGuard(allocator: std.mem.Allocator, scheme: []const u8, line: []const u8, options: Options) !NormalizedNode {
+    const body = try requireBody(line, scheme);
+    const parts = splitFragment(body);
+    const query_main = splitQuery(parts.before);
+    const authority = std.mem.trimRight(u8, query_main.before, "/");
+
+    var secret_from_auth: ?[]u8 = null;
+    defer if (secret_from_auth) |v| allocator.free(v);
+    var hostport: []const u8 = authority;
+    if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at| {
+        const userinfo = authority[0..at];
+        hostport = authority[at + 1 ..];
+        if (userinfo.len > 0) {
+            secret_from_auth = try urlDecodeAlloc(allocator, userinfo);
+        }
+    }
+
+    const hp = try splitHostPortAlloc(allocator, hostport);
+    defer hp.deinit(allocator);
+    const name = if (parts.fragment.len > 0) try urlDecodeAlloc(allocator, parts.fragment) else try allocator.dupe(u8, hp.host);
+    defer allocator.free(name);
+
+    const secret_from_q = try queryFirstOfAlloc(allocator, query_main.query, &.{ "secretkey", "secretKey", "privatekey", "privateKey", "private-key" });
+    defer if (secret_from_q) |v| allocator.free(v);
+    const secret_key = if (secret_from_auth != null and secret_from_auth.?.len > 0)
+        secret_from_auth.?
+    else if (secret_from_q != null and secret_from_q.?.len > 0)
+        secret_from_q.?
+    else
+        return error.InvalidUri;
+
+    const public_key = (try queryFirstOfAlloc(allocator, query_main.query, &.{ "publickey", "publicKey", "public-key", "peer-public-key", "pub" })) orelse return error.InvalidUri;
+    defer allocator.free(public_key);
+
+    var node = try baseNode(allocator, "wireguard", name, hp.host, hp.port, options);
+    errdefer node.deinit(allocator);
+    node.wg_secret_key = try allocator.dupe(u8, secret_key);
+    node.wg_public_key = try allocator.dupe(u8, public_key);
+
+    if (try queryFirstOfAlloc(allocator, query_main.query, &.{ "presharedkey", "preSharedKey", "pre-shared-key", "psk" })) |v| {
+        node.wg_preshared_key = v;
+    }
+    const addr_main = try queryFirstOfAlloc(allocator, query_main.query, &.{ "address", "ip", "local-address" });
+    defer if (addr_main) |v| allocator.free(v);
+    const addr_v6 = try queryFirstOfAlloc(allocator, query_main.query, &.{"ipv6"});
+    defer if (addr_v6) |v| allocator.free(v);
+    node.wg_address = try combineWireGuardAddressesAlloc(allocator, addr_main, addr_v6);
+
+    if (try queryFirstOfAlloc(allocator, query_main.query, &.{"reserved"})) |raw_res| {
+        defer allocator.free(raw_res);
+        node.wg_reserved = try parseWireGuardReservedCanonicalAlloc(allocator, raw_res);
+    }
+    if (try queryFirstOfAlloc(allocator, query_main.query, &.{"mtu"})) |raw_mtu| {
+        defer allocator.free(raw_mtu);
+        node.wg_mtu = try parseWireGuardMtu(raw_mtu);
+    }
+    if (try queryFirstOfAlloc(allocator, query_main.query, &.{ "keepalive", "keepAlive", "persistent-keepalive", "persistentKeepalive" })) |raw_ka| {
+        defer allocator.free(raw_ka);
+        node.wg_keepalive = try parseWireGuardKeepAlive(raw_ka);
+    }
+    if (try queryFirstOfAlloc(allocator, query_main.query, &.{ "dns", "remoteDNS", "remote-dns" })) |v| {
+        node.wg_remote_dns = v;
+    }
+    if (try queryFirstOfAlloc(allocator, query_main.query, &.{ "allowedips", "allowedIPs", "allowed-ips" })) |v| {
+        node.wg_allowed_ips = v;
+    }
+    if (try xrayQueryObject(allocator, query_main.query, "fm")) |fm| {
+        node.finalmask = fm;
+    } else if (try xrayQueryObject(allocator, query_main.query, "finalmask")) |fm2| {
+        node.finalmask = fm2;
+    }
+
+    if (options.include_raw) node.raw_uri = try allocator.dupe(u8, line);
+    return node;
+}
+
+fn looksLikeWireGuardConf(input: []const u8) bool {
+    var has_interface = false;
+    var has_peer = false;
+    var it = std.mem.splitScalar(u8, trimBom(input), '\n');
+    while (it.next()) |line_raw| {
+        const line = std.mem.trim(u8, line_raw, " \t\r");
+        if (line.len == 0 or line[0] == '#' or line[0] == ';') continue;
+        if (stringEqualsIgnoreCase(line, "[Interface]")) has_interface = true;
+        if (stringEqualsIgnoreCase(line, "[Peer]")) has_peer = true;
+        if (has_interface and has_peer) return true;
+    }
+    return false;
+}
+
+fn parseWireGuardConfIntoResult(allocator: std.mem.Allocator, content: []const u8, options: Options, result: *ParseResult) !void {
+    const Section = enum { none, iface, peer };
+    var sec: Section = .none;
+
+    var iface_name: ?[]u8 = null;
+    defer if (iface_name) |v| allocator.free(v);
+    var iface_priv: ?[]u8 = null;
+    defer if (iface_priv) |v| allocator.free(v);
+    var iface_addr: ?[]u8 = null;
+    defer if (iface_addr) |v| allocator.free(v);
+    var iface_dns: ?[]u8 = null;
+    defer if (iface_dns) |v| allocator.free(v);
+    var iface_mtu: ?u16 = null;
+    var iface_reserved: ?[]u8 = null;
+    defer if (iface_reserved) |v| allocator.free(v);
+
+    var peer_pub: ?[]u8 = null;
+    defer if (peer_pub) |v| allocator.free(v);
+    var peer_psk: ?[]u8 = null;
+    defer if (peer_psk) |v| allocator.free(v);
+    var peer_endpoint: ?[]u8 = null;
+    defer if (peer_endpoint) |v| allocator.free(v);
+    var peer_allowed: ?[]u8 = null;
+    defer if (peer_allowed) |v| allocator.free(v);
+    var peer_ka: ?u32 = null;
+    var peer_reserved: ?[]u8 = null;
+    defer if (peer_reserved) |v| allocator.free(v);
+    var peer_active = false;
+
+    const flushPeer = struct {
+        fn call(
+            alloc: std.mem.Allocator,
+            opts: Options,
+            res: *ParseResult,
+            p_active: *bool,
+            i_name: ?[]const u8,
+            i_priv: ?[]const u8,
+            i_addr: ?[]const u8,
+            i_dns: ?[]const u8,
+            i_mtu: ?u16,
+            i_res: ?[]const u8,
+            p_pub: *?[]u8,
+            p_psk: *?[]u8,
+            p_ep: *?[]u8,
+            p_allowed: *?[]u8,
+            p_ka: *?u32,
+            p_res: *?[]u8,
+        ) !void {
+            if (!p_active.*) return;
+            p_active.* = false;
+            defer {
+                if (p_pub.*) |v| alloc.free(v);
+                p_pub.* = null;
+                if (p_psk.*) |v| alloc.free(v);
+                p_psk.* = null;
+                if (p_ep.*) |v| alloc.free(v);
+                p_ep.* = null;
+                if (p_allowed.*) |v| alloc.free(v);
+                p_allowed.* = null;
+                p_ka.* = null;
+                if (p_res.*) |v| alloc.free(v);
+                p_res.* = null;
+            }
+            res.total_lines += 1;
+            res.uri_lines += 1;
+            const priv = i_priv orelse {
+                res.invalid_lines += 1;
+                return;
+            };
+            const pubk = p_pub.* orelse {
+                res.invalid_lines += 1;
+                return;
+            };
+            const ep = p_ep.* orelse {
+                res.invalid_lines += 1;
+                return;
+            };
+            const hp = splitHostPortAlloc(alloc, ep) catch {
+                res.invalid_lines += 1;
+                return;
+            };
+            defer hp.deinit(alloc);
+            const default_name = try std.fmt.allocPrint(alloc, "WireGuard-{s}", .{hp.host});
+            defer alloc.free(default_name);
+            const name_text = if (i_name != null and i_name.?.len > 0) i_name.? else default_name;
+
+            var node = try baseNode(alloc, "wireguard", name_text, hp.host, hp.port, opts);
+            errdefer node.deinit(alloc);
+            node.wg_secret_key = try alloc.dupe(u8, priv);
+            node.wg_public_key = try alloc.dupe(u8, pubk);
+            if (p_psk.*) |v| {
+                if (v.len > 0) node.wg_preshared_key = try alloc.dupe(u8, v);
+            }
+            if (i_addr) |v| {
+                if (v.len > 0) node.wg_address = try alloc.dupe(u8, v);
+            }
+            if (i_dns) |v| {
+                if (v.len > 0) node.wg_remote_dns = try alloc.dupe(u8, v);
+            }
+            node.wg_mtu = i_mtu;
+            if (p_allowed.*) |v| {
+                if (v.len > 0) node.wg_allowed_ips = try alloc.dupe(u8, v);
+            }
+            node.wg_keepalive = p_ka.*;
+            if (p_res.* orelse i_res) |raw_r| {
+                if (raw_r.len > 0) {
+                    node.wg_reserved = parseWireGuardReservedCanonicalAlloc(alloc, raw_r) catch {
+                        node.deinit(alloc);
+                        res.invalid_lines += 1;
+                        return;
+                    };
+                }
+            }
+            try res.addOwnedNode(alloc, node);
+        }
+    }.call;
+
+    var lines = std.mem.splitScalar(u8, trimBom(content), '\n');
+    while (lines.next()) |line_raw| {
+        const line = std.mem.trim(u8, line_raw, " \t\r");
+        if (line.len == 0) continue;
+        if (line[0] == '#' or line[0] == ';') {
+            const comment_body = std.mem.trim(u8, line[1..], " \t");
+            if (std.mem.indexOfScalar(u8, comment_body, ':')) |c_idx| {
+                const ck = std.mem.trim(u8, comment_body[0..c_idx], " \t");
+                const cv = std.mem.trim(u8, comment_body[c_idx + 1 ..], " \t");
+                if (stringEqualsIgnoreCase(ck, "Name") and cv.len > 0 and iface_name == null) {
+                    setOwnedOptionalString(allocator, &iface_name, try allocator.dupe(u8, cv));
+                }
+            } else if (std.mem.indexOfScalar(u8, comment_body, '=')) |e_idx| {
+                const ck = std.mem.trim(u8, comment_body[0..e_idx], " \t");
+                const cv = std.mem.trim(u8, comment_body[e_idx + 1 ..], " \t");
+                if (stringEqualsIgnoreCase(ck, "Reserved") and cv.len > 0 and iface_reserved == null) {
+                    setOwnedOptionalString(allocator, &iface_reserved, try allocator.dupe(u8, cv));
+                }
+            }
+            continue;
+        }
+        if (stringEqualsIgnoreCase(line, "[Interface]")) {
+            try flushPeer(allocator, options, result, &peer_active, iface_name, iface_priv, iface_addr, iface_dns, iface_mtu, iface_reserved, &peer_pub, &peer_psk, &peer_endpoint, &peer_allowed, &peer_ka, &peer_reserved);
+            if (iface_priv) |v| allocator.free(v);
+            iface_priv = null;
+            if (iface_addr) |v| allocator.free(v);
+            iface_addr = null;
+            if (iface_dns) |v| allocator.free(v);
+            iface_dns = null;
+            iface_mtu = null;
+            if (iface_reserved) |v| allocator.free(v);
+            iface_reserved = null;
+            sec = .iface;
+            continue;
+        }
+        if (stringEqualsIgnoreCase(line, "[Peer]")) {
+            try flushPeer(allocator, options, result, &peer_active, iface_name, iface_priv, iface_addr, iface_dns, iface_mtu, iface_reserved, &peer_pub, &peer_psk, &peer_endpoint, &peer_allowed, &peer_ka, &peer_reserved);
+            sec = .peer;
+            peer_active = true;
+            continue;
+        }
+        const eq_idx = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+        const k = std.mem.trim(u8, line[0..eq_idx], " \t");
+        var v = std.mem.trim(u8, line[eq_idx + 1 ..], " \t");
+        if (std.mem.indexOfScalar(u8, v, '#')) |h_idx| {
+            v = std.mem.trim(u8, v[0..h_idx], " \t");
+        }
+        if (v.len == 0) continue;
+
+        switch (sec) {
+            .iface => {
+                if (stringEqualsIgnoreCase(k, "PrivateKey")) {
+                    setOwnedOptionalString(allocator, &iface_priv, try allocator.dupe(u8, v));
+                } else if (stringEqualsIgnoreCase(k, "Address")) {
+                    try appendYamlListOrScalarToSlot(allocator, &iface_addr, v);
+                } else if (stringEqualsIgnoreCase(k, "DNS")) {
+                    try appendYamlListOrScalarToSlot(allocator, &iface_dns, v);
+                } else if (stringEqualsIgnoreCase(k, "MTU")) {
+                    iface_mtu = parseWireGuardMtu(v) catch iface_mtu;
+                } else if (stringEqualsIgnoreCase(k, "Reserved")) {
+                    setOwnedOptionalString(allocator, &iface_reserved, try allocator.dupe(u8, v));
+                }
+            },
+            .peer => {
+                if (stringEqualsIgnoreCase(k, "PublicKey")) {
+                    setOwnedOptionalString(allocator, &peer_pub, try allocator.dupe(u8, v));
+                } else if (stringEqualsIgnoreCase(k, "PresharedKey") or stringEqualsIgnoreCase(k, "PreSharedKey")) {
+                    setOwnedOptionalString(allocator, &peer_psk, try allocator.dupe(u8, v));
+                } else if (stringEqualsIgnoreCase(k, "Endpoint")) {
+                    setOwnedOptionalString(allocator, &peer_endpoint, try allocator.dupe(u8, v));
+                } else if (stringEqualsIgnoreCase(k, "AllowedIPs")) {
+                    try appendYamlListOrScalarToSlot(allocator, &peer_allowed, v);
+                } else if (stringEqualsIgnoreCase(k, "PersistentKeepalive") or stringEqualsIgnoreCase(k, "KeepAlive")) {
+                    peer_ka = parseWireGuardKeepAlive(v) catch peer_ka;
+                } else if (stringEqualsIgnoreCase(k, "Reserved")) {
+                    setOwnedOptionalString(allocator, &peer_reserved, try allocator.dupe(u8, v));
+                }
+            },
+            .none => {},
+        }
+    }
+    try flushPeer(allocator, options, result, &peer_active, iface_name, iface_priv, iface_addr, iface_dns, iface_mtu, iface_reserved, &peer_pub, &peer_psk, &peer_endpoint, &peer_allowed, &peer_ka, &peer_reserved);
 }
 
 fn parseNaive(allocator: std.mem.Allocator, scheme: []const u8, line: []const u8, options: Options) !NormalizedNode {
@@ -7285,7 +8018,9 @@ fn isSupportedScheme(scheme: []const u8) bool {
         std.ascii.eqlIgnoreCase(scheme, "socks5") or
         std.ascii.eqlIgnoreCase(scheme, "socks") or
         std.ascii.eqlIgnoreCase(scheme, "mieru") or
-        std.ascii.eqlIgnoreCase(scheme, "mierus");
+        std.ascii.eqlIgnoreCase(scheme, "mierus") or
+        std.ascii.eqlIgnoreCase(scheme, "wireguard") or
+        std.ascii.eqlIgnoreCase(scheme, "wg");
 }
 
 fn looksLikeTextError(input: []const u8) bool {
@@ -9463,7 +10198,7 @@ fn checkXrayRetiredNodeAlloc(allocator: std.mem.Allocator, obj: std.json.ObjectM
         defer allocator.free(server);
 
         if (!std.mem.eql(u8, net, "xdrive") and
-            !std.mem.eql(u8, xp, "socks") and !std.mem.eql(u8, xp, "socks5") and !std.mem.eql(u8, xp, "vmess") and
+            !std.mem.eql(u8, xp, "socks") and !std.mem.eql(u8, xp, "socks5") and !std.mem.eql(u8, xp, "wireguard") and !std.mem.eql(u8, xp, "vmess") and
             (sec.len == 0 or std.mem.eql(u8, sec, "none")) and
             (enc.len == 0 or std.mem.eql(u8, enc, "none")) and
             !isPrivateXrayHost(server))
@@ -9472,7 +10207,7 @@ fn checkXrayRetiredNodeAlloc(allocator: std.mem.Allocator, obj: std.json.ObjectM
         }
 
         if (std.mem.eql(u8, sec, "tls") and !std.mem.eql(u8, net, "xdrive") and
-            !std.mem.eql(u8, xp, "socks") and !std.mem.eql(u8, xp, "socks5"))
+            !std.mem.eql(u8, xp, "socks") and !std.mem.eql(u8, xp, "socks5") and !std.mem.eql(u8, xp, "wireguard"))
         {
             const ai = try jsonFieldToTextAlloc(allocator, obj, ai_key);
             defer allocator.free(ai);
@@ -9712,6 +10447,7 @@ fn fancyssTypePrefix(type_id: []const u8, xray_prot: []const u8) []const u8 {
         if (std.mem.eql(u8, xray_prot, "vmess")) return "🟠vmess节点：";
         if (std.mem.eql(u8, xray_prot, "vless")) return "🟣vless节点：";
         if (std.mem.eql(u8, xray_prot, "socks")) return "🔹SOCKS5节点：";
+        if (std.mem.eql(u8, xray_prot, "wireguard")) return "🔸WireGuard节点：";
         return "🟣xray节点：";
     }
     if (std.mem.eql(u8, type_id, "5")) return "🟡trojan节点：";
@@ -9823,7 +10559,7 @@ fn isKnownOrIgnoredSchemeLower(scheme_lc: []const u8) bool {
     const known = [_][]const u8{
         "ss", "ssr", "vmess", "vless", "trojan", "hysteria2", "hy2",
         "tuic", "naive+https", "naive+quic", "anytls", "socks5", "socks",
-        "mieru", "mierus",
+        "mieru", "mierus", "wireguard", "wg",
         "http", "https",
     };
     for (known) |k| {
@@ -9881,7 +10617,8 @@ fn writeFancyssShellSummaryFile(
     const r_at = raw_counts.get("anytls") orelse 0;
     const r_sk = raw_counts.get("socks5") orelse 0;
     const r_mr = raw_counts.get("mieru") orelse 0;
-    var r_tot = r_ss + r_ssr + r_vm + r_vl + r_tj + r_h2 + r_at + r_sk + r_mr;
+    const r_wg = raw_counts.get("wireguard") orelse 0;
+    var r_tot = r_ss + r_ssr + r_vm + r_vl + r_tj + r_h2 + r_at + r_sk + r_mr + r_wg;
     if (std.mem.eql(u8, pkg_type, "full")) {
         r_tot += r_tc + r_nv;
     }
@@ -9894,10 +10631,10 @@ fn writeFancyssShellSummaryFile(
     var file = try std.fs.cwd().createFile(path, .{ .truncate = true });
     defer file.close();
     const w = file.deprecatedWriter();
-    try w.print("{d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n", .{
-        raw_uri, r_ss, r_ssr, r_vm, r_vl, r_tj, r_h2, r_tc, r_nv, r_at, r_sk, r_mr, r_tot,
+    try w.print("{d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n", .{
+        raw_uri, r_ss, r_ssr, r_vm, r_vl, r_tj, r_h2, r_tc, r_nv, r_at, r_sk, r_mr, r_wg, r_tot,
     });
-    try w.print("{d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n", .{
+    try w.print("{d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n", .{
         result.uri_lines,
         rendered_nodes.len,
         filtered_nodes,
@@ -9913,6 +10650,7 @@ fn writeFancyssShellSummaryFile(
         kept_counts.get("anytls") orelse 0,
         kept_counts.get("socks5") orelse 0,
         kept_counts.get("mieru") orelse 0,
+        kept_counts.get("wireguard") orelse 0,
     });
 
     // Lines 3+: unsupported URI scheme counts (matching sub_log_unsupported_scheme_summary)
@@ -11940,5 +12678,138 @@ test "parse mieru uris, official protobuf link, clash yaml, and render fancyss j
         try std.testing.expectEqualStrings("MULTIPLEXING_HIGH", res.nodes.items[1].mieru_mux.?);
         try std.testing.expectEqualStrings("HANDSHAKE_NO_WAIT", res.nodes.items[1].mieru_handshake.?);
         try std.testing.expectEqual(@as(u16, 1380), res.nodes.items[1].mieru_mtu.?);
+    }
+}
+
+test "wireguard uri, official conf, clash yaml, and fancyss json export" {
+    const a = std.testing.allocator;
+    const opts = Options{
+        .command = .parse_uri_lines,
+        .format = .fancyss,
+        .mode = "7",
+        .pkg_type = "full",
+    };
+
+    // 1. wireguard:// URI with WARP base64 reserved ("CAoM" -> [8, 10, 12]), dual-stack address, psk, mtu, keepalive, dns
+    {
+        const uri = "wireguard://c2VjcmV0a2V5MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM%3D@162.159.192.1:2408?publickey=cHVibGlja2V5MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM%3D&address=172.16.0.2/32,2606:4700:110::2/128&reserved=CAoM&mtu=1280&presharedkey=cHNrMTIz&keepalive=25&dns=1.1.1.1,1.0.0.1#CF-WARP";
+        var res = try parseSubscription(a, uri, opts);
+        defer res.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), res.nodes.items.len);
+        const n = res.nodes.items[0];
+        try std.testing.expectEqualStrings("wireguard", n.scheme);
+        try std.testing.expectEqualStrings("CF-WARP", n.name);
+        try std.testing.expectEqualStrings("162.159.192.1", n.server);
+        try std.testing.expectEqual(@as(u16, 2408), n.port);
+        try std.testing.expectEqualStrings("c2VjcmV0a2V5MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM=", n.wg_secret_key.?);
+        try std.testing.expectEqualStrings("cHVibGlja2V5MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM=", n.wg_public_key.?);
+        try std.testing.expectEqualStrings("8,10,12", n.wg_reserved.?);
+        try std.testing.expectEqual(@as(u16, 1280), n.wg_mtu.?);
+        try std.testing.expectEqual(@as(u32, 25), n.wg_keepalive.?);
+
+        const rendered = (try buildFancyssNodeJsonAlloc(a, n, opts)).?;
+        defer a.free(rendered);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, rendered, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectEqualStrings("4", obj.get("type").?.string);
+        try std.testing.expectEqualStrings("wireguard", obj.get("xray_prot").?.string);
+        try std.testing.expectEqualStrings("1", obj.get("xray_use_json").?.string);
+        try std.testing.expectEqualStrings("162.159.192.1", obj.get("server").?.string);
+        try std.testing.expectEqualStrings("2408", obj.get("port").?.string);
+
+        const decoded_xj = try decodeBase64SmartAlloc(a, obj.get("xray_json").?.string);
+        defer a.free(decoded_xj);
+        var xj_parsed = try std.json.parseFromSlice(std.json.Value, a, decoded_xj, .{});
+        defer xj_parsed.deinit();
+        const ob = xj_parsed.value.object.get("outbounds").?.array.items[0].object;
+        try std.testing.expectEqualStrings("wireguard", ob.get("protocol").?.string);
+        const st = ob.get("settings").?.object;
+        try std.testing.expectEqual(true, st.get("noKernelTun").?.bool);
+        try std.testing.expectEqual(@as(i64, 1280), st.get("mtu").?.integer);
+        try std.testing.expectEqual(@as(i64, 8), st.get("reserved").?.array.items[0].integer);
+        try std.testing.expectEqual(@as(i64, 10), st.get("reserved").?.array.items[1].integer);
+        try std.testing.expectEqual(@as(i64, 12), st.get("reserved").?.array.items[2].integer);
+        const peer = st.get("peers").?.array.items[0].object;
+        try std.testing.expectEqualStrings("162.159.192.1:2408", peer.get("endpoint").?.string);
+        try std.testing.expectEqualStrings("cHNrMTIz", peer.get("preSharedKey").?.string);
+        try std.testing.expectEqual(@as(i64, 25), peer.get("keepAlive").?.integer);
+    }
+
+    // 2. Official WireGuard .conf ([Interface] / [Peer])
+    {
+        const conf =
+            \\# Name: LA-Home-WG
+            \\[Interface]
+            \\PrivateKey = privkey_conf_1234567890
+            \\Address = 10.66.66.2/32, fd42:42:42::2/128
+            \\DNS = 1.1.1.1, 8.8.8.8
+            \\MTU = 1380
+            \\
+            \\[Peer]
+            \\PublicKey = pubkey_conf_1234567890
+            \\PresharedKey = psk_conf_123
+            \\Endpoint = 23.106.155.137:51820
+            \\AllowedIPs = 0.0.0.0/0, ::/0
+            \\PersistentKeepalive = 20
+            \\
+        ;
+        var res = try parseSubscription(a, conf, opts);
+        defer res.deinit(a);
+        try std.testing.expectEqual(InputKind.wireguard_conf, res.kind);
+        try std.testing.expectEqual(@as(usize, 1), res.nodes.items.len);
+        const n = res.nodes.items[0];
+        try std.testing.expectEqualStrings("LA-Home-WG", n.name);
+        try std.testing.expectEqualStrings("23.106.155.137", n.server);
+        try std.testing.expectEqual(@as(u16, 51820), n.port);
+        try std.testing.expectEqualStrings("10.66.66.2/32,fd42:42:42::2/128", n.wg_address.?);
+        try std.testing.expectEqualStrings("1.1.1.1,8.8.8.8", n.wg_remote_dns.?);
+        try std.testing.expectEqual(@as(u16, 1380), n.wg_mtu.?);
+        try std.testing.expectEqual(@as(u32, 20), n.wg_keepalive.?);
+    }
+
+    // 3. Clash / Mihomo YAML type: wireguard (both flat and nested peers)
+    {
+        const yaml =
+            \\proxies:
+            \\  - name: WG-Flat
+            \\    type: wireguard
+            \\    server: 23.106.155.137
+            \\    port: 51820
+            \\    ip: 10.66.66.2/32
+            \\    ipv6: fd42:42:42::2/128
+            \\    private-key: priv_flat_1
+            \\    public-key: pub_flat_1
+            \\    pre-shared-key: psk_flat_1
+            \\    reserved: [12, 34, 56]
+            \\    mtu: 1280
+            \\    dns: [1.1.1.1, 1.0.0.1]
+            \\    udp: true
+            \\  - name: WG-Peers
+            \\    type: wireguard
+            \\    ip: 172.16.0.2/32
+            \\    private-key: priv_peers_2
+            \\    peers:
+            \\      - server: 162.159.193.1
+            \\        port: 2408
+            \\        public-key: pub_peers_2
+            \\        reserved:
+            \\          - 1
+            \\          - 2
+            \\          - 3
+            \\        allowed-ips:
+            \\          - 0.0.0.0/0
+            \\
+        ;
+        var res = try parseSubscription(a, yaml, opts);
+        defer res.deinit(a);
+        try std.testing.expectEqual(@as(usize, 2), res.nodes.items.len);
+        try std.testing.expectEqualStrings("WG-Flat", res.nodes.items[0].name);
+        try std.testing.expectEqualStrings("12,34,56", res.nodes.items[0].wg_reserved.?);
+        try std.testing.expectEqualStrings("10.66.66.2/32,fd42:42:42::2/128", res.nodes.items[0].wg_address.?);
+        try std.testing.expectEqualStrings("WG-Peers", res.nodes.items[1].name);
+        try std.testing.expectEqualStrings("162.159.193.1", res.nodes.items[1].server);
+        try std.testing.expectEqual(@as(u16, 2408), res.nodes.items[1].port);
+        try std.testing.expectEqualStrings("1,2,3", res.nodes.items[1].wg_reserved.?);
     }
 }

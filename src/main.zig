@@ -4,7 +4,7 @@ const c_regex = @cImport({
     @cInclude("regex.h");
 });
 
-const app_version = "0.1.55";
+const app_version = "0.1.56";
 const max_input_size = 64 * 1024 * 1024;
 
 const Command = enum {
@@ -11385,6 +11385,56 @@ const XdriveParseOutcome = struct {
     }
 };
 
+fn isValidXdriveSqlTable(name: []const u8) bool {
+    if (name.len == 0 or name.len > 63) return false;
+    const c0 = name[0];
+    if (!std.ascii.isAlphabetic(c0) and c0 != '_') return false;
+    for (name[1..]) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '_') return false;
+    }
+    return true;
+}
+
+fn isValidXdriveDbPart(part: []const u8) bool {
+    if (part.len == 0 or part.len > 128) return false;
+    if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
+    for (part) |ch| {
+        if (ch == '/' or ch == '\\' or ch == '{' or ch == '}' or ch == 0 or ch == '\r' or ch == '\n' or ch == ' ') return false;
+    }
+    return true;
+}
+
+fn validateXdriveDbEndpoint(ep: []const u8) ?enum { sql, redis } {
+    if (std.mem.indexOfAny(u8, ep, "?#%@ \t\r\n") != null) return null;
+    var rest: []const u8 = "";
+    var is_redis = false;
+    if (startsWithIgnoreAsciiCase(ep, "postgres://")) {
+        rest = ep[11..];
+    } else if (startsWithIgnoreAsciiCase(ep, "mysql://")) {
+        rest = ep[8..];
+    } else if (startsWithIgnoreAsciiCase(ep, "redis://")) {
+        rest = ep[8..];
+        is_redis = true;
+    } else {
+        return null;
+    }
+    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return null;
+    const hostport = rest[0..slash];
+    if (hostport.len == 0 or hostport[hostport.len - 1] == ':') return null;
+    const path = rest[slash + 1 ..];
+    if (is_redis) {
+        if (std.mem.indexOfScalar(u8, path, '/') != null) return null;
+        if (!isValidXdriveDbPart(path)) return null;
+        _ = std.fmt.parseUnsigned(u32, path, 10) catch return null;
+        return .redis;
+    }
+    const second_slash = std.mem.indexOfScalar(u8, path, '/') orelse return null;
+    const db_name = path[0..second_slash];
+    const table_name = path[second_slash + 1 ..];
+    if (!isValidXdriveDbPart(db_name) or !isValidXdriveSqlTable(table_name)) return null;
+    return .sql;
+}
+
 fn parseXdriveJsonDocumentsAlloc(
     allocator: std.mem.Allocator,
     raw: []const u8,
@@ -11575,6 +11625,11 @@ fn parseXdriveJsonDocumentsAlloc(
         const store_ok = blk: {
             const st = store orelse break :blk false;
             const svc = jsonFilledStr(st.get("service")) orelse break :blk false;
+            const ep_val = jsonFilledStr(st.get("endpoint"));
+            const rf_val = jsonFilledStr(st.get("remoteFolder"));
+            if (ep_val != null and rf_val != null and !std.mem.eql(u8, ep_val.?, rf_val.?)) break :blk false;
+            const top_ep = ep_val orelse rf_val;
+
             if (std.mem.eql(u8, svc, "template")) {
                 const tpl = if (st.get("template")) |v| (if (v == .object) v.object else null) else null;
                 const t = tpl orelse break :blk false;
@@ -11589,17 +11644,64 @@ fn parseXdriveJsonDocumentsAlloc(
                     jsonFilledStr(lst_o.?.get("url")) != null and
                     jsonFilledStr(lst_o.?.get("namesRegex")) != null;
             } else if (std.mem.eql(u8, svc, "s3")) {
-                if (jsonFilledStr(st.get("remoteFolder")) == null) break :blk false;
+                const sec = st.get("secrets") orelse break :blk false;
+                if (sec != .array or sec.array.items.len < 2 or sec.array.items.len > 3) break :blk false;
+                if (jsonFilledStr(sec.array.items[0]) == null or jsonFilledStr(sec.array.items[1]) == null) break :blk false;
+                // Xray v26.12.31 unified S3 format: top-level http(s) endpoint + optional s3.{region,prefix}
+                if (top_ep) |ep| {
+                    if (startsWithIgnoreAsciiCase(ep, "http://") or startsWithIgnoreAsciiCase(ep, "https://")) {
+                        if (st.get("s3")) |s3v| {
+                            if (s3v != .null and s3v != .object) break :blk false;
+                        }
+                        break :blk true;
+                    }
+                }
+                // Backward-compatible legacy v26.12.22 S3 format (auto-upgraded at runtime by node-tool)
+                if (rf_val == null) break :blk false;
                 const s3 = if (st.get("s3")) |v| (if (v == .object) v.object else null) else null;
                 const s3o = s3 orelse break :blk false;
                 if (jsonFilledStr(s3o.get("bucket")) == null) break :blk false;
-                const ep = jsonFilledStr(s3o.get("endpoint")) orelse break :blk false;
-                if (!startsWithIgnoreAsciiCase(ep, "http://") and !startsWithIgnoreAsciiCase(ep, "https://")) break :blk false;
+                const legacy_ep = jsonFilledStr(s3o.get("endpoint")) orelse break :blk false;
+                break :blk startsWithIgnoreAsciiCase(legacy_ep, "http://") or startsWithIgnoreAsciiCase(legacy_ep, "https://");
+            } else if (std.mem.eql(u8, svc, "db")) {
+                const ep = top_ep orelse break :blk false;
+                const kind = validateXdriveDbEndpoint(ep) orelse break :blk false;
                 const sec = st.get("secrets") orelse break :blk false;
-                if (sec != .array or sec.array.items.len < 2 or sec.array.items.len > 3) break :blk false;
-                break :blk jsonFilledStr(sec.array.items[0]) != null and jsonFilledStr(sec.array.items[1]) != null;
+                if (sec != .array) break :blk false;
+                const db_opt = if (st.get("db")) |dv| blk_db: {
+                    if (dv == .null) break :blk_db null;
+                    if (dv != .object) break :blk false;
+                    break :blk_db dv.object;
+                } else null;
+                if (kind == .redis) {
+                    if (sec.array.items.len < 1 or sec.array.items.len > 2) break :blk false;
+                    for (sec.array.items) |it| {
+                        if (jsonFilledStr(it) == null) break :blk false;
+                    }
+                    if (db_opt) |d| {
+                        if (d.get("prefix")) |pv| {
+                            if (pv != .null and (pv != .string or (pv.string.len > 0 and !isValidXdriveDbPart(pv.string)))) break :blk false;
+                        }
+                        // Redis only supports db.prefix
+                        if (d.get("autoCreateTable") != null or d.get("deleteBatchSize") != null or
+                            d.get("prefetchCount") != null or d.get("prefetchBytes") != null or
+                            d.get("disablePrefetch") != null or d.get("maxOpenConns") != null or
+                            d.get("maxIdleConns") != null)
+                        {
+                            break :blk false;
+                        }
+                    }
+                    break :blk true;
+                } else {
+                    if (sec.array.items.len != 2) break :blk false;
+                    if (jsonFilledStr(sec.array.items[0]) == null or jsonFilledStr(sec.array.items[1]) == null) break :blk false;
+                    if (db_opt) |d| {
+                        if (jsonFilledStr(d.get("prefix")) != null) break :blk false;
+                    }
+                    break :blk true;
+                }
             } else if (std.mem.eql(u8, svc, "google-drive") or std.mem.eql(u8, svc, "Google Drive")) {
-                if (jsonFilledStr(st.get("remoteFolder")) == null) break :blk false;
+                if (top_ep == null) break :blk false;
                 const sec = st.get("secrets") orelse break :blk false;
                 if (sec != .array or sec.array.items.len != 3) break :blk false;
                 for (sec.array.items) |it| {
@@ -11607,7 +11709,7 @@ fn parseXdriveJsonDocumentsAlloc(
                 }
                 break :blk true;
             } else if (std.mem.eql(u8, svc, "local")) {
-                break :blk jsonFilledStr(st.get("remoteFolder")) != null;
+                break :blk top_ep != null;
             }
             break :blk false;
         };
@@ -11741,6 +11843,35 @@ test "P2-4: parseXdriveJsonDocumentsAlloc validates S3 XDRIVE doc and rejects in
     const bad_doc = "{\"remarks\":\"Bad\",\"outbound\":{\"protocol\":\"vmess\"}}";
     try std.testing.expectError(error.InvalidXdriveItem, parseXdriveJsonDocumentsAlloc(a, bad_doc, "", "7", null, null, true, err_buf.writer(a)));
     try std.testing.expect(std.mem.indexOf(u8, err_buf.items, "VLESS / XDRIVE") != null);
+
+    // Xray v26.12.31 unified S3 format (top-level endpoint + optional s3.{region,prefix})
+    const s3_v31 =
+        \\{"remarks":"S3v31","outbound":{"protocol":"vless","settings":{"address":"s3.example.org","port":443,"id":"11111111-1111-1111-1111-111111111111","encryption":"mlkem768x25519plus.native.0rtt.abc"},"streamSettings":{"network":"xdrive","security":"tls","xdriveSettings":{"service":"s3","endpoint":"https://s3.example.org/my-bucket","secrets":["AK","SK"],"s3":{"region":"us-east-1","prefix":"fancyss"}}}}}
+    ;
+    var res_s3_v31 = try parseXdriveJsonDocumentsAlloc(a, s3_v31, "grp_s3", "7", null, null, true, err_buf.writer(a));
+    defer res_s3_v31.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), res_s3_v31.kept_count);
+
+    // Xray v26.12.31 DB backend (PostgreSQL & Redis)
+    const db_pg =
+        \\{"remarks":"DBpg","outbound":{"protocol":"vless","settings":{"address":"db.example.org","port":5432,"id":"11111111-1111-1111-1111-111111111111","encryption":"mlkem768x25519plus.native.0rtt.abc"},"streamSettings":{"network":"xdrive","security":"tls","xdriveSettings":{"service":"db","endpoint":"postgres://db.example.org/mydb/objects","secrets":["user","pass"]}}}}
+    ;
+    var res_pg = try parseXdriveJsonDocumentsAlloc(a, db_pg, "grp_db", "7", null, null, true, err_buf.writer(a));
+    defer res_pg.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), res_pg.kept_count);
+
+    const db_redis =
+        \\{"remarks":"DBredis","outbound":{"protocol":"vless","settings":{"address":"r.example.org","port":6379,"id":"11111111-1111-1111-1111-111111111111","encryption":"mlkem768x25519plus.native.0rtt.abc"},"streamSettings":{"network":"xdrive","security":"tls","xdriveSettings":{"service":"db","endpoint":"redis://r.example.org/0","db":{"prefix":"link-a"},"secrets":["pw"]}}}}
+    ;
+    var res_redis = try parseXdriveJsonDocumentsAlloc(a, db_redis, "grp_db", "7", null, null, true, err_buf.writer(a));
+    defer res_redis.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), res_redis.kept_count);
+
+    // Reject SQL-only db options on Redis
+    const db_redis_bad =
+        \\{"remarks":"DBredisBad","outbound":{"protocol":"vless","settings":{"address":"r.example.org","port":6379,"id":"11111111-1111-1111-1111-111111111111","encryption":"mlkem768x25519plus.native.0rtt.abc"},"streamSettings":{"network":"xdrive","security":"tls","xdriveSettings":{"service":"db","endpoint":"redis://r.example.org/0","db":{"maxOpenConns":8},"secrets":["pw"]}}}}
+    ;
+    try std.testing.expectError(error.InvalidXdriveItem, parseXdriveJsonDocumentsAlloc(a, db_redis_bad, "", "7", null, null, true, err_buf.writer(a)));
 }
 
 test "Clash YAML supports bare dash sequence items and JSON-style quoted flow-map keys" {
